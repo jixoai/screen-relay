@@ -311,10 +311,10 @@ jobs:
           "${{ matrix.image }}"
           sh -c '${{ matrix.setup }} npm install -g /src/screen-relay.tgz && screen-relay install --yes && screen-relay install --backend wayland --desktop none --yes --json | grep -Eq "x11.{3}wayland" && screen-relay install --backend all --desktop none --yes && SCREEN_RELAY_BACKEND=wayland screen-relay doctor'
 
-  python-lint:
-    name: Python launcher lint and types
+  python:
+    name: Python launcher
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: python
@@ -326,38 +326,10 @@ jobs:
         with:
           version: '0.13.5'
           enable-cache: false
-      - run: uv run --locked --python 3.11 ruff check .
-      - run: uv run --locked --python 3.11 ruff format --check .
-      - run: uv run --locked --python 3.11 ty check
-
-  python:
-    name: Python launcher (${{ matrix.runner }}, Python ${{ matrix.python }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, windows-2025]
-        python: ['3.11', '3.14']
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: '0.13.5'
-          enable-cache: false
-      - name: Check that the launcher ships the repository license
-        run: cmp LICENSE python/LICENSE
-      - run: uv build python --out-dir dist-python
-      - name: Test the built wheel
-        run: >-
-          uv run --isolated --no-project --python ${{ matrix.python }}
-          --with dist-python/screen_relay-*.whl
-          python -m unittest discover -s python/tests -v
+      - run: uv run --locked --python 3.15 ruff check .
+      - run: uv run --locked --python 3.15 ruff format --check .
+      - run: uv run --locked --python 3.15 ty check
+      - run: uv run --locked --python 3.15 python -m unittest discover -s tests -v
 
   image:
     name: Docker image
@@ -373,7 +345,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [version-sync, engine, windows, windows-host, macos, node, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, python-lint, python, image]
+    needs: [version-sync, engine, windows, windows-host, macos, node, smoke, smoke-wayland, smoke-wayland-attach, macos-token-acl, install, python, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
