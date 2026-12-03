@@ -34,16 +34,21 @@ class MainTest(unittest.TestCase):
         self.assertIn("Node.js 22", stderr.getvalue())
 
     def test_replaces_the_process_on_posix(self) -> None:
-        with mock.patch.object(cli.shutil, "which", return_value="/usr/bin/npx"), mock.patch.object(
-            cli.os, "name", "posix"
-        ), mock.patch.object(cli.os, "execv") as execv:
+        with (
+            mock.patch.object(cli.shutil, "which", return_value="/usr/bin/npx"),
+            mock.patch.object(cli.os, "name", "posix"),
+            mock.patch.object(cli.os, "execv") as execv,
+        ):
             cli.main(["status", "--json"])
         execv.assert_called_once_with("/usr/bin/npx", ["npx", "--yes", PINNED, "status", "--json"])
 
     def test_reads_sys_argv_by_default(self) -> None:
-        with mock.patch.object(cli.sys, "argv", ["screen-relay", "doctor"]), mock.patch.object(
-            cli.shutil, "which", return_value="/usr/bin/npx"
-        ), mock.patch.object(cli.os, "name", "posix"), mock.patch.object(cli.os, "execv") as execv:
+        with (
+            mock.patch.object(cli.sys, "argv", ["screen-relay", "doctor"]),
+            mock.patch.object(cli.shutil, "which", return_value="/usr/bin/npx"),
+            mock.patch.object(cli.os, "name", "posix"),
+            mock.patch.object(cli.os, "execv") as execv,
+        ):
             cli.main()
         execv.assert_called_once_with("/usr/bin/npx", ["npx", "--yes", PINNED, "doctor"])
 
@@ -52,9 +57,11 @@ class MainTest(unittest.TestCase):
         process.__enter__.return_value = process
         process.wait.return_value = 3
         npx = r"C:\Program Files\nodejs\npx.cmd"
-        with mock.patch.object(cli.shutil, "which", return_value=npx), mock.patch.object(
-            cli.os, "name", "nt"
-        ), mock.patch.object(cli.subprocess, "Popen", return_value=process) as popen:
+        with (
+            mock.patch.object(cli.shutil, "which", return_value=npx),
+            mock.patch.object(cli.os, "name", "nt"),
+            mock.patch.object(cli.subprocess, "Popen", return_value=process) as popen,
+        ):
             self.assertEqual(cli.main(["down"]), 3)
         popen.assert_called_once_with([npx, "--yes", PINNED, "down"])
 
