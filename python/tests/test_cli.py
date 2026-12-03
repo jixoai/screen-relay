@@ -9,7 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr
 from importlib import import_module
 from pathlib import Path
 from unittest import mock
@@ -144,7 +144,7 @@ class MainTest(LauncherTestCase):
             node = windows_node(Path(name))
             script = Path(name) / "node_modules" / "npm" / "bin" / "npx-cli.js"
             with (
-                mock.patch.object(cli.shutil, "which", return_value=str(node)),
+                mock.patch.dict(os.environ, {"PATH": name}),
                 mock.patch.object(cli, "WINDOWS", True),
                 mock.patch.object(cli.subprocess, "Popen", return_value=process) as popen,
             ):
@@ -155,22 +155,26 @@ class MainTest(LauncherTestCase):
 
     def test_never_runs_a_batch_file_on_windows(self) -> None:
         stderr = io.StringIO()
-        with (
-            mock.patch.object(cli.shutil, "which", return_value=r"C:\nodejs\node.cmd"),
-            mock.patch.object(cli, "WINDOWS", True),
-            mock.patch.object(cli.subprocess, "Popen") as popen,
-            redirect_stderr(stderr),
-        ):
-            self.assertEqual(cli.main(["type", "hello & calc.exe"]), 1)
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            (directory / "node.cmd").touch()
+            (directory / "npx.cmd").touch()
+            with (
+                mock.patch.dict(os.environ, {"PATH": name}),
+                mock.patch.object(cli, "WINDOWS", True),
+                mock.patch.object(cli.subprocess, "Popen") as popen,
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(cli.main(["type", "hello & calc.exe"]), 1)
         popen.assert_not_called()
         self.assertIn("node.exe", stderr.getvalue())
 
     def test_reports_missing_npx_cli_on_windows(self) -> None:
         stderr = io.StringIO()
         with tempfile.TemporaryDirectory() as name:
-            node = windows_node(Path(name), script=None)
+            windows_node(Path(name), script=None)
             with (
-                mock.patch.object(cli.shutil, "which", side_effect=[str(node), None]),
+                mock.patch.dict(os.environ, {"PATH": name}),
                 mock.patch.object(cli, "WINDOWS", True),
                 mock.patch.object(cli.subprocess, "Popen") as popen,
                 redirect_stderr(stderr),
@@ -182,12 +186,28 @@ class MainTest(LauncherTestCase):
     def test_uses_an_npx_executable_beside_a_foreign_node(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
-            node = directory / "node.exe"
+            (directory / "node.exe").touch()
             npx = directory / "npx.exe"
-            node.touch()
             npx.touch()
-            with mock.patch.object(cli.shutil, "which", side_effect=[str(node), str(npx)]):
+            with mock.patch.dict(os.environ, {"PATH": name}):
                 self.assertEqual(cli.windows_npx(), [str(npx)])
+
+    def test_ignores_decoy_executables_in_working_directory(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as decoy_name,
+            tempfile.TemporaryDirectory() as real_name,
+        ):
+            decoy = Path(decoy_name)
+            windows_node(decoy)
+            (decoy / "npx.exe").touch()
+            real = Path(real_name)
+            real_node = windows_node(real)
+            real_script = real / "node_modules" / "npm" / "bin" / "npx-cli.js"
+            with chdir(decoy):
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "relative"])}):
+                    self.assertIsNone(cli.windows_npx())
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", real_name])}):
+                    self.assertEqual(cli.windows_npx(), [str(real_node), str(real_script)])
 
     def test_waits_for_the_child_after_ctrl_c_on_windows(self) -> None:
         process = mock.MagicMock()
@@ -215,10 +235,13 @@ class WindowsArgumentsTest(LauncherTestCase):
             else:
                 node.symlink_to(Path(real_node).resolve())
             recorded = directory / "argv.json"
+            path = os.pathsep.join(entry for entry in (name, os.environ.get("PATH", "")) if entry)
             with (
-                mock.patch.object(cli.shutil, "which", return_value=str(node)),
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": path, "SCREEN_RELAY_TEST_ARGV": str(recorded)},
+                ),
                 mock.patch.object(cli, "WINDOWS", True),
-                mock.patch.dict(os.environ, {"SCREEN_RELAY_TEST_ARGV": str(recorded)}),
             ):
                 code = cli.main(list(args))
             return code, json.loads(recorded.read_text())

@@ -61,21 +61,34 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def windows_path_exe(name: str) -> Path | None:
+    """Return the first ``name`` file in an absolute PATH directory, ignoring cwd."""
+    for raw in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw.strip().strip('"')
+        if not entry:
+            continue
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def windows_npx() -> list[str] | None:
     """Return a command that runs npx on Windows without cmd.exe parsing its arguments.
 
-    Only executables are accepted, never the npx.cmd shim, and the current directory is
-    not searched, so a node.exe in it cannot be run instead of the installed Node.
+    Searches only absolute PATH directories for .exe binaries, never batch shims or cwd.
     """
-    os.environ["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
-    node = shutil.which("node")
-    if node is not None and Path(node).suffix.lower() == ".exe":
-        script = Path(node).parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
+    node = windows_path_exe("node.exe")
+    if node is not None:
+        script = node.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
         if script.is_file():
-            return [node, str(script)]
-    npx = shutil.which("npx")
-    if npx is not None and Path(npx).suffix.lower() == ".exe":
-        return [npx]
+            return [str(node), str(script)]
+    npx = windows_path_exe("npx.exe")
+    if npx is not None:
+        return [str(npx)]
     return None
 
 
