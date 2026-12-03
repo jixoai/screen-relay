@@ -58,7 +58,7 @@ jobs:
             fi
           fi
 
-          PYPI_STATUS=$(curl -sS --max-time 15 --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/$PACKAGE_NAME/$LOCAL_VERSION/json")
+          PYPI_STATUS=$(curl -sS --max-time 15 --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/$PACKAGE_NAME/$LOCAL_VERSION/json" || true)
           case "$PYPI_STATUS" in
             200)
               echo "$LOCAL_VERSION is already on PyPI, skipping the Python launcher"
@@ -69,7 +69,7 @@ jobs:
               echo "needs_pypi_release=true" >> "$GITHUB_OUTPUT"
               ;;
             *)
-              echo "PyPI answered $PYPI_STATUS for $LOCAL_VERSION; publishing the launcher so uv publish can skip files that already exist"
+              echo "PyPI answered ${PYPI_STATUS:-an error} for $LOCAL_VERSION; publishing the launcher so uv publish can skip files that already exist"
               echo "needs_pypi_release=true" >> "$GITHUB_OUTPUT"
               ;;
           esac
