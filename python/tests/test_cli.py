@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr
+from importlib import import_module
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +27,13 @@ class CommandTest(unittest.TestCase):
     def test_forwards_arguments_unchanged_and_in_order(self) -> None:
         args = ["up", "-d", "--name", "two words", "--json", "--", "--not-for-npx"]
         self.assertEqual(cli.command(args), ["npx", "--yes", PINNED, *args])
+
+
+class EntryPointTest(unittest.TestCase):
+    def test_the_declared_console_script_resolves_to_main(self) -> None:
+        project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
+        module, attribute = project["project"]["scripts"]["screen-relay"].split(":")
+        self.assertIs(getattr(import_module(module), attribute), cli.main)
 
 
 UNTRUSTED_TEXT = [
@@ -77,6 +86,16 @@ class MainTest(LauncherTestCase):
         execv.assert_not_called()
         popen.assert_not_called()
         self.assertIn("instead of the screen-relay npm CLI", stderr.getvalue())
+
+    def test_runs_when_the_marker_is_not_one(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {cli.RUNNING: "0"}),
+            mock.patch.object(cli.shutil, "which", return_value="/usr/bin/npx"),
+            mock.patch.object(cli, "WINDOWS", False),
+            mock.patch.object(cli.os, "execv") as execv,
+        ):
+            cli.main(["up"])
+        execv.assert_called_once()
 
     def test_marks_the_child_environment(self) -> None:
         with (
@@ -151,7 +170,7 @@ class MainTest(LauncherTestCase):
         with tempfile.TemporaryDirectory() as name:
             node = windows_node(Path(name), script=None)
             with (
-                mock.patch.object(cli.shutil, "which", return_value=str(node)),
+                mock.patch.object(cli.shutil, "which", side_effect=[str(node), None]),
                 mock.patch.object(cli, "WINDOWS", True),
                 mock.patch.object(cli.subprocess, "Popen") as popen,
                 redirect_stderr(stderr),
@@ -159,6 +178,16 @@ class MainTest(LauncherTestCase):
                 self.assertEqual(cli.main(["up"]), 1)
         popen.assert_not_called()
         self.assertIn("npx-cli.js", stderr.getvalue())
+
+    def test_uses_an_npx_executable_beside_a_foreign_node(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            node = directory / "node.exe"
+            npx = directory / "npx.exe"
+            node.touch()
+            npx.touch()
+            with mock.patch.object(cli.shutil, "which", side_effect=[str(node), str(npx)]):
+                self.assertEqual(cli.windows_npx(), [str(npx)])
 
     def test_waits_for_the_child_after_ctrl_c_on_windows(self) -> None:
         process = mock.MagicMock()

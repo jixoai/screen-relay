@@ -21,8 +21,8 @@ MISSING_NPX = (
 
 MISSING_WINDOWS_NPX = (
     "Error: screen-relay needs node.exe on your PATH with npm's npx-cli.js in "
-    "node_modules\\npm\\bin next to it, as the Node.js installer sets up. "
-    "Install Node.js 22 or newer, then run the command again."
+    "node_modules\\npm\\bin next to it, or an npx.exe on your PATH for that "
+    "node.exe. Install Node.js 22 or newer, then run the command again."
 )
 
 LOOP = (
@@ -40,10 +40,11 @@ def command(args: list[str]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     """Run the pinned screen-relay CLI with ``argv`` and return its exit code."""
     args = sys.argv[1:] if argv is None else argv
-    if os.environ.get(RUNNING):
+    if os.environ.get(RUNNING) == "1":
         print(LOOP, file=sys.stderr)
         return 1
     os.environ[RUNNING] = "1"
+    os.environ["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
 
     if WINDOWS:
         npx = windows_npx()
@@ -61,14 +62,21 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def windows_npx() -> list[str] | None:
-    """Return node.exe and npm's npx-cli.js, so that npx runs without cmd.exe parsing arguments."""
+    """Return a command that runs npx on Windows without cmd.exe parsing its arguments.
+
+    Only executables are accepted, never the npx.cmd shim, and the current directory is
+    not searched, so a node.exe in it cannot be run instead of the installed Node.
+    """
+    os.environ["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
     node = shutil.which("node")
-    if node is None or Path(node).suffix.lower() != ".exe":
-        return None
-    script = Path(node).parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
-    if not script.is_file():
-        return None
-    return [node, str(script)]
+    if node is not None and Path(node).suffix.lower() == ".exe":
+        script = Path(node).parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
+        if script.is_file():
+            return [node, str(script)]
+    npx = shutil.which("npx")
+    if npx is not None and Path(npx).suffix.lower() == ".exe":
+        return [npx]
+    return None
 
 
 def run_child(argv: list[str]) -> int:
