@@ -94,18 +94,26 @@ uint64_t sampleFrameHash(const uint8_t* px, int w, int h) {
   return hash;
 }
 
-void waitForSwiftShaderStable(const uint8_t* px, int w, int h, uint64_t presented_ms,
+bool waitForSwiftShaderStable(const uint8_t* px, int w, int h, uint64_t presented_ms,
                               const std::atomic<bool>& stop, int stop_fd) {
   const uint64_t start = nowMs();
   uint64_t prev_h = sampleFrameHash(px, w, h);
-  for (int iter = 0; iter < 18 && !stop.load(); ++iter) {
+  int stable_polls = 0;
+  while (!stop.load()) {
     pollfd pfd{stop_fd, POLLIN, 0};
-    if (::poll(&pfd, 1, 4) > 0 || stop.load()) return;
+    if (::poll(&pfd, 1, 4) > 0 || stop.load()) return false;
     const uint64_t cur_h = sampleFrameHash(px, w, h);
-    if (cur_h == prev_h && (nowMs() - presented_ms) >= 16) return;
-    prev_h = cur_h;
-    if (nowMs() - start >= 85) return;
+    const uint64_t now = nowMs();
+    if (cur_h == prev_h) {
+      ++stable_polls;
+      if (stable_polls >= 2 && (now - presented_ms) >= 16) return true;
+    } else {
+      stable_polls = 0;
+      prev_h = cur_h;
+    }
+    if (now - start >= 120) return false;
   }
+  return false;
 }
 
 std::string configuredSock() {
@@ -122,6 +130,14 @@ struct MappedBuf {
   const uint8_t* ptr = nullptr;
   size_t sz = 0;
   int fd = -1;
+
+  MappedBuf(const uint8_t* p, size_t s, int f) : ptr(p), sz(s), fd(f) {}
+  ~MappedBuf() {
+    if (ptr) ::munmap(const_cast<uint8_t*>(ptr), sz);
+    if (fd >= 0) ::close(fd);
+  }
+  MappedBuf(const MappedBuf&) = delete;
+  MappedBuf& operator=(const MappedBuf&) = delete;
 };
 
 struct InodeKey {
@@ -148,6 +164,7 @@ class AndroidCaptureSource final : public CaptureSource {
     const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4;
     ready_buf_.resize(bytes, 0);
     front_buf_.resize(bytes, 0);
+    settle_scratch_.resize(bytes, 0);
 
     if (!stop_wake_.valid()) throw std::runtime_error("eventfd creation failed");
     tfd_ = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -178,10 +195,7 @@ class AndroidCaptureSource final : public CaptureSource {
     frame_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mtx_);
-    for (auto& [key, mb] : cache_) {
-      if (mb.ptr) ::munmap(const_cast<uint8_t*>(mb.ptr), mb.sz);
-      if (mb.fd >= 0) ::close(mb.fd);
-    }
+    cur_buf_.reset();
     cache_.clear();
     if (tfd_ >= 0) ::close(tfd_);
   }
@@ -198,7 +212,7 @@ class AndroidCaptureSource final : public CaptureSource {
       frame_dirty_ = false;
       return true;
     }
-    if (pending_settle_ && cur_px_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
       return true;
     }
     return false;
@@ -207,19 +221,30 @@ class AndroidCaptureSource final : public CaptureSource {
   FrameView capture() override {
     const size_t total = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     std::unique_lock<std::mutex> lock(mtx_);
-    if (!has_frame_ && !cur_px_ && !initial_wait_done_) {
+    if (!has_frame_ && !cur_buf_ && !initial_wait_done_) {
       frame_cv_.wait_for(lock, std::chrono::milliseconds(1500),
-                         [this] { return stop_.load() || has_frame_ || cur_px_ != nullptr; });
+                         [this] { return stop_.load() || has_frame_ || cur_buf_ != nullptr; });
       initial_wait_done_ = true;
     }
-    if (pending_settle_ && cur_px_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
-      if (!has_frame_) {
-        waitForSwiftShaderStable(cur_px_, width_, height_, last_present_ms_, stop_, stop_wake_.handle());
+    if (pending_settle_ && cur_buf_ && (!has_frame_ || nowMs() - last_present_ms_ >= 35)) {
+      auto settle_buf = cur_buf_;
+      const uint64_t settle_seq = cur_seq_;
+      const uint64_t settle_present_ms = last_present_ms_;
+      lock.unlock();
+      const bool settled = waitForSwiftShaderStable(
+          settle_buf->ptr, width_, height_, settle_present_ms, stop_, stop_wake_.handle());
+      swizzleRgbaToBgra(settle_buf->ptr, settle_scratch_.data(), total);
+      lock.lock();
+      if (!stop_.load() && settle_seq > published_seq_) {
+        ready_buf_.swap(settle_scratch_);
+        has_frame_ = true;
+        if (settled) {
+          published_seq_ = settle_seq;
+          if (cur_seq_ == settle_seq) {
+            pending_settle_ = false;
+          }
+        }
       }
-      swizzleRgbaToBgra(cur_px_, ready_buf_.data(), total);
-      pending_settle_ = false;
-      has_frame_ = true;
-      published_seq_ = cur_seq_;
     }
     frame_dirty_ = false;
     std::memcpy(front_buf_.data(), ready_buf_.data(), front_buf_.size());
@@ -373,9 +398,9 @@ class AndroidCaptureSource final : public CaptureSource {
               static_cast<uint64_t>(st.st_size) >= raw_sz &&
               static_cast<uint64_t>(st.st_size) <= std::numeric_limits<size_t>::max()) {
             const InodeKey key{st.st_dev, st.st_ino};
-            const uint8_t* px = nullptr;
-            const uint8_t* prev_to_copy = nullptr;
-            const uint8_t* same_to_copy = nullptr;
+            std::shared_ptr<MappedBuf> buf;
+            std::shared_ptr<MappedBuf> prev_to_copy;
+            std::shared_ptr<MappedBuf> same_to_copy;
             uint64_t prev_present_ms = 0;
             uint64_t same_present_ms = 0;
             uint64_t copy_seq = 0;
@@ -383,44 +408,40 @@ class AndroidCaptureSource final : public CaptureSource {
               std::lock_guard<std::mutex> lock(mtx_);
               auto it = cache_.find(key);
               if (it != cache_.end()) {
-                px = it->second.ptr;
+                buf = it->second;
                 ::close(fd);
               } else {
                 if (cache_.size() >= 6) {
-                  for (auto& [k, mb] : cache_) {
-                    if (mb.ptr) ::munmap(const_cast<uint8_t*>(mb.ptr), mb.sz);
-                    if (mb.fd >= 0) ::close(mb.fd);
-                  }
                   cache_.clear();
-                  cur_px_ = nullptr;
+                  cur_buf_.reset();
                 }
                 void* mapped = ::mmap(nullptr, raw_sz, PROT_READ, MAP_SHARED, fd, 0);
                 if (mapped != MAP_FAILED) {
-                  px = static_cast<const uint8_t*>(mapped);
-                  cache_[key] = MappedBuf{px, raw_sz, fd};
+                  buf = std::make_shared<MappedBuf>(static_cast<const uint8_t*>(mapped), raw_sz, fd);
+                  cache_[key] = buf;
                 } else {
                   ::close(fd);
                 }
               }
-              if (px) {
+              if (buf) {
                 const uint64_t seq = ++present_seq_;
-                if (cur_px_ && cur_px_ != px) {
-                  prev_to_copy = cur_px_;
+                if (cur_buf_ && cur_buf_->ptr != buf->ptr) {
+                  prev_to_copy = cur_buf_;
                   prev_present_ms = last_present_ms_;
                   copy_seq = cur_seq_;
-                  cur_px_ = px;
+                  cur_buf_ = buf;
                   cur_seq_ = seq;
                   last_present_ms_ = nowMs();
                   pending_settle_ = true;
-                } else if (cur_px_ == px) {
-                  same_to_copy = px;
+                } else if (cur_buf_ && cur_buf_->ptr == buf->ptr) {
+                  same_to_copy = buf;
                   same_present_ms = nowMs();
                   copy_seq = seq;
                   cur_seq_ = seq;
                   last_present_ms_ = same_present_ms;
                   pending_settle_ = false;
                 } else {
-                  cur_px_ = px;
+                  cur_buf_ = buf;
                   cur_seq_ = seq;
                   last_present_ms_ = nowMs();
                   pending_settle_ = true;
@@ -429,8 +450,9 @@ class AndroidCaptureSource final : public CaptureSource {
               }
             }
             if (prev_to_copy) {
-              waitForSwiftShaderStable(prev_to_copy, width_, height_, prev_present_ms, stop_, stop_wake_.handle());
-              swizzleRgbaToBgra(prev_to_copy, scratch.data(), total);
+              (void)waitForSwiftShaderStable(
+                  prev_to_copy->ptr, width_, height_, prev_present_ms, stop_, stop_wake_.handle());
+              swizzleRgbaToBgra(prev_to_copy->ptr, scratch.data(), total);
               std::lock_guard<std::mutex> lock(mtx_);
               if (copy_seq > published_seq_) {
                 ready_buf_.swap(scratch);
@@ -440,8 +462,9 @@ class AndroidCaptureSource final : public CaptureSource {
                 frame_cv_.notify_all();
               }
             } else if (same_to_copy) {
-              waitForSwiftShaderStable(same_to_copy, width_, height_, same_present_ms, stop_, stop_wake_.handle());
-              swizzleRgbaToBgra(same_to_copy, scratch.data(), total);
+              (void)waitForSwiftShaderStable(
+                  same_to_copy->ptr, width_, height_, same_present_ms, stop_, stop_wake_.handle());
+              swizzleRgbaToBgra(same_to_copy->ptr, scratch.data(), total);
               std::lock_guard<std::mutex> lock(mtx_);
               if (copy_seq > published_seq_) {
                 ready_buf_.swap(scratch);
@@ -469,8 +492,8 @@ class AndroidCaptureSource final : public CaptureSource {
   std::string sock_path_;
   std::mutex mtx_;
   std::condition_variable frame_cv_;
-  std::unordered_map<InodeKey, MappedBuf, InodeKeyHash> cache_;
-  const uint8_t* cur_px_ = nullptr;
+  std::unordered_map<InodeKey, std::shared_ptr<MappedBuf>, InodeKeyHash> cache_;
+  std::shared_ptr<MappedBuf> cur_buf_;
   uint64_t present_seq_ = 0;
   uint64_t cur_seq_ = 0;
   uint64_t published_seq_ = 0;
@@ -481,6 +504,7 @@ class AndroidCaptureSource final : public CaptureSource {
   bool frame_dirty_ = false;
   std::vector<uint8_t> ready_buf_;
   std::vector<uint8_t> front_buf_;
+  std::vector<uint8_t> settle_scratch_;
   std::thread worker_;
 };
 

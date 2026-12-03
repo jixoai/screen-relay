@@ -39,81 +39,135 @@ class AndroidInputBackend final : public InputBackend {
   }
 
   void pressKey(NativeKey key) override {
+    std::lock_guard<std::mutex> lock(mtx_);
     char buf[64];
     std::snprintf(buf, sizeof(buf), "K %u 1\n", key);
-    sendLine(buf);
+    sendLineLocked(buf);
   }
 
   void releaseKey(NativeKey key) override {
+    std::lock_guard<std::mutex> lock(mtx_);
     char buf[64];
     std::snprintf(buf, sizeof(buf), "K %u 0\n", key);
-    sendLine(buf);
+    sendLineLocked(buf);
   }
 
   bool typeText(uint32_t codepoint) override {
-    if (codepoint == '\n') return sendLine("K 66 1\nK 66 0\n");
-    if (codepoint == '\t') return sendLine("K 61 1\nK 61 0\n");
+    if (codepoint == '\n') {
+      std::lock_guard<std::mutex> lock(mtx_);
+      sendLineLocked("K 66 1\nK 66 0\n");
+      return true;
+    }
+    if (codepoint == '\t') {
+      std::lock_guard<std::mutex> lock(mtx_);
+      sendLineLocked("K 61 1\nK 61 0\n");
+      return true;
+    }
     if (codepoint < 0x20 || codepoint > 0x7E) return false;
     char buf[64];
     std::snprintf(buf, sizeof(buf), "T %u\n", codepoint);
-    return sendLine(buf);
+    std::lock_guard<std::mutex> lock(mtx_);
+    sendLineLocked(buf);
+    return true;
   }
 
   void pressButton(unsigned button) override {
+    std::lock_guard<std::mutex> lock(mtx_);
     if (button == 1) {
       char buf[64];
       std::snprintf(buf, sizeof(buf), "D %d %d\n", x_, y_);
-      if (sendLine(buf)) down_ = true;
+      if (sendLineLocked(buf)) {
+        down_ = true;
+        press_failed_mask_ &= static_cast<uint8_t>(~(1u << 1));
+      } else {
+        press_failed_mask_ |= static_cast<uint8_t>(1u << 1);
+      }
     } else if (button == 3) {
-      sendLine("K 4 1\nK 4 0\n");
+      if (sendLineLocked("K 4 1\nK 4 0\n")) {
+        press_failed_mask_ &= static_cast<uint8_t>(~(1u << 3));
+      } else {
+        press_failed_mask_ |= static_cast<uint8_t>(1u << 3);
+      }
     }
   }
 
   void releaseButton(unsigned button) override {
-    if (button == 1 && down_) {
-      char buf[64];
-      std::snprintf(buf, sizeof(buf), "U %d %d\n", x_, y_);
-      if (sendLine(buf)) down_ = false;
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (button == 1) {
+      if (down_) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "U %d %d\n", x_, y_);
+        if (sendLineLocked(buf)) down_ = false;
+      } else if (press_failed_mask_ & static_cast<uint8_t>(1u << 1)) {
+        press_failed_mask_ &= static_cast<uint8_t>(~(1u << 1));
+        failed_ = true;
+        record_failed_ = true;
+      }
+    } else if (button == 3 && (press_failed_mask_ & static_cast<uint8_t>(1u << 3))) {
+      press_failed_mask_ &= static_cast<uint8_t>(~(1u << 3));
+      failed_ = true;
+      record_failed_ = true;
     }
   }
 
   void move(int x, int y) override {
+    std::lock_guard<std::mutex> lock(mtx_);
     x_ = x;
     y_ = y;
     if (down_) {
       char buf[64];
       std::snprintf(buf, sizeof(buf), "M %d %d\n", x_, y_);
-      sendLine(buf);
+      sendLineLocked(buf);
+    } else if (press_failed_mask_ & static_cast<uint8_t>(1u << 1)) {
+      failed_ = true;
+      record_failed_ = true;
     }
   }
 
   void scroll(unsigned axis, int notches) override {
+    std::lock_guard<std::mutex> lock(mtx_);
     char buf[64];
     std::snprintf(buf, sizeof(buf), "W %d %d %u %d\n", x_, y_, axis, notches);
-    sendLine(buf);
+    sendLineLocked(buf);
   }
 
   void resetLocks() override {}
   void fence(std::shared_ptr<InputFence> mark) override {
     bool applied = true;
+    size_t dropped = 0;
     {
       std::lock_guard<std::mutex> lock(mtx_);
+      if (record_failed_) {
+        ++dropped_;
+        record_failed_ = false;
+      }
       applied = !failed_;
+      dropped = dropped_;
       failed_ = false;
+      dropped_ = 0;
     }
-    if (mark) mark->complete(applied, 0);
+    if (mark) mark->complete(applied, dropped);
   }
   size_t pending() const override { return 0; }
   void cancel() override {
     std::lock_guard<std::mutex> lock(mtx_);
     failed_ = false;
+    record_failed_ = false;
+    dropped_ = 0;
+    press_failed_mask_ = 0;
   }
-  void flush() override {}
+  void flush() override {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (record_failed_) {
+      ++dropped_;
+      record_failed_ = false;
+    }
+  }
   std::pair<uint16_t, uint16_t> dimensions() const override { return {width_, height_}; }
   const char* name() const override { return "android"; }
 
  private:
-  bool ensureOpen() {
+  bool ensureOpenLocked() {
     if (fifo_fd_ >= 0) return true;
     std::string base_name;
     const int dir_fd = openSecureParentDir(fifo_path_, base_name);
@@ -143,10 +197,10 @@ class AndroidInputBackend final : public InputBackend {
     return true;
   }
 
-  bool sendLine(const char* line) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    if (!ensureOpen()) {
+  bool sendLineLocked(const char* line) {
+    if (!ensureOpenLocked()) {
       failed_ = true;
+      record_failed_ = true;
       return false;
     }
     const size_t len = std::strlen(line);
@@ -162,12 +216,14 @@ class AndroidInputBackend final : public InputBackend {
     if (err == 0) return true;
     if (err == EAGAIN || err == EWOULDBLOCK) {
       failed_ = true;
+      record_failed_ = true;
       return false;
     }
     ::close(fifo_fd_);
     fifo_fd_ = -1;
-    if (!ensureOpen() || tryWrite() != 0) {
+    if (!ensureOpenLocked() || tryWrite() != 0) {
       failed_ = true;
+      record_failed_ = true;
       return false;
     }
     return true;
@@ -176,7 +232,10 @@ class AndroidInputBackend final : public InputBackend {
   uint16_t width_ = 720, height_ = 1520;
   int x_ = 360, y_ = 760;
   bool down_ = false;
+  uint8_t press_failed_mask_ = 0;
   bool failed_ = false;
+  bool record_failed_ = false;
+  size_t dropped_ = 0;
   int fifo_fd_ = -1;
   std::string fifo_path_;
   std::mutex mtx_;

@@ -226,10 +226,10 @@ void testInputFifoSecurityAndProtocol() {
   TempDir root;
   ScopedEnv size_env("RELAY_ANDROID_SIZE", "320x240");
 
-  const auto checkFence = [](relay::InputBackend& input, bool expected_applied, const char* msg) {
+  const auto checkFence = [](relay::InputBackend& input, bool expected_applied, size_t expected_dropped, const char* msg) {
     auto fence = std::make_shared<RecordingFence>();
     input.fence(fence);
-    require(fence->called && fence->applied == expected_applied && fence->dropped == 0, msg);
+    require(fence->called && fence->applied == expected_applied && fence->dropped == expected_dropped, msg);
   };
 
   {
@@ -238,31 +238,71 @@ void testInputFifoSecurityAndProtocol() {
     require(::chmod(world_dir.c_str(), 0777) == 0, "chmod world dir failed");
     ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", world_dir + "/input.fifo");
     auto input = relay::android::makeInputBackend();
-    require(!input->typeText('A'), "world-writable parent directory must be rejected");
-    checkFence(*input, false, "fence must report failure after rejected typeText FIFO open");
-    checkFence(*input, true, "fence must reset failure state after completing");
+    require(input->typeText('A'), "supported ASCII should return true even when FIFO open fails");
+    input->flush();
+    checkFence(*input, false, 1, "fence must report dropped=1 after rejected typeText FIFO open");
+    checkFence(*input, true, 0, "fence must reset failure state after completing");
 
     input->pressKey(29);
-    checkFence(*input, false, "fence must report failure when pressKey cannot open FIFO");
+    checkFence(*input, false, 1, "fence must report failure and dropped=1 when pressKey cannot open FIFO");
 
     input->releaseKey(29);
-    checkFence(*input, false, "fence must report failure when releaseKey cannot open FIFO");
+    checkFence(*input, false, 1, "fence must report failure and dropped=1 when releaseKey cannot open FIFO");
 
     input->pressKey(29);
     input->cancel();
     require(!input->typeText(0x00E9), "non-ASCII Unicode should still return false after cancel");
-    checkFence(*input, true, "cancel must clear stale failure before next owner batch");
+    checkFence(*input, true, 0, "cancel must clear stale failure before next owner batch");
 
     input->pressButton(1);
+    input->flush();
     input->move(20, 30);
+    input->flush();
     input->releaseButton(1);
-    checkFence(*input, false, "fence must report failure when pointer button cannot open FIFO");
+    input->flush();
+    checkFence(*input, false, 3, "failed drag batch must report all 3 records dropped");
 
     input->pressButton(3);
-    checkFence(*input, false, "fence must report failure when right click cannot open FIFO");
+    input->flush();
+    input->releaseButton(3);
+    input->flush();
+    checkFence(*input, false, 2, "failed right click batch must report both records dropped");
 
     input->scroll(0, 2);
-    checkFence(*input, false, "fence must report failure when scroll cannot open FIFO");
+    checkFence(*input, false, 1, "fence must report failure when scroll cannot open FIFO");
+
+    relay::InputController controller(relay::android::makeInputBackend());
+    relay::InputEvent down{};
+    down.type = 4;
+    down.code = 1;
+    down.x = 32768;
+    down.y = 32768;
+    relay::InputEvent up{};
+    up.type = 5;
+    up.code = 1;
+    up.x = 32768;
+    up.y = 32768;
+    require(controller.apply(down) == relay::InputStatus::ok, "controller click down status");
+    require(controller.apply(up) == relay::InputStatus::ok, "controller click up status");
+    controller.releaseAll();
+    auto click_fence = std::make_shared<RecordingFence>();
+    controller.fence(click_fence);
+    require(click_fence->called && !click_fence->applied && click_fence->dropped == 2,
+            "click with unusable FIFO must drop both posted records so applied computes to 0");
+
+    relay::InputEvent text_a{};
+    text_a.type = 8;
+    text_a.value = 'A';
+    relay::InputEvent text_b{};
+    text_b.type = 8;
+    text_b.value = 'B';
+    require(controller.apply(text_a) == relay::InputStatus::ok, "controller ASCII A status");
+    require(controller.apply(text_b) == relay::InputStatus::ok, "controller ASCII B status");
+    controller.releaseAll();
+    auto text_fence = std::make_shared<RecordingFence>();
+    controller.fence(text_fence);
+    require(text_fence->called && !text_fence->applied && text_fence->dropped == 2,
+            "typeText batch with unusable FIFO must drop every posted record");
   }
 
   {
@@ -272,7 +312,9 @@ void testInputFifoSecurityAndProtocol() {
     require(::symlink(real_dir.c_str(), link_dir.c_str()) == 0, "symlink dir failed");
     ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", link_dir + "/input.fifo");
     auto input = relay::android::makeInputBackend();
-    require(!input->typeText('A'), "symlink parent directory must be rejected");
+    require(input->typeText('A'), "supported ASCII returns true before FIFO open check");
+    input->flush();
+    checkFence(*input, false, 1, "symlink parent directory must be rejected");
   }
 
   {
@@ -282,7 +324,9 @@ void testInputFifoSecurityAndProtocol() {
     std::ofstream(reg_path) << "not a fifo";
     ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", reg_path);
     auto input = relay::android::makeInputBackend();
-    require(!input->typeText('A'), "regular file at FIFO path must be rejected");
+    require(input->typeText('A'), "supported ASCII returns true before FIFO type check");
+    input->flush();
+    checkFence(*input, false, 1, "regular file at FIFO path must be rejected");
   }
 
   {
@@ -294,7 +338,9 @@ void testInputFifoSecurityAndProtocol() {
     require(::symlink(target_fifo.c_str(), link_fifo.c_str()) == 0, "symlink fifo failed");
     ScopedEnv fifo_env("RELAY_ANDROID_INPUT_FIFO", link_fifo);
     auto input = relay::android::makeInputBackend();
-    require(!input->typeText('A'), "symlink at FIFO path must be rejected");
+    require(input->typeText('A'), "supported ASCII returns true before FIFO symlink check");
+    input->flush();
+    checkFence(*input, false, 1, "symlink at FIFO path must be rejected");
   }
 
   {
@@ -309,7 +355,8 @@ void testInputFifoSecurityAndProtocol() {
     require(input->typeText('\n'), "newline should succeed");
     require(input->typeText('\t'), "tab should succeed");
     require(!input->typeText(0x00E9), "non-ASCII Unicode should return false");
-    checkFence(*input, true, "valid FIFO writes and unsupported Unicode rejection must keep fence applied=true");
+    input->flush();
+    checkFence(*input, true, 0, "valid FIFO writes and unsupported Unicode rejection must keep fence applied=true");
 
     struct stat st {};
     require(::lstat(fifo_path.c_str(), &st) == 0 && S_ISFIFO(st.st_mode), "FIFO should be created");
@@ -321,7 +368,8 @@ void testInputFifoSecurityAndProtocol() {
     input->releaseButton(1);
     input->pressKey(*input->nativeKey(0xE0));
     input->releaseKey(*input->nativeKey(0xE0));
-    checkFence(*input, true, "valid pointer and key FIFO writes must complete fence with applied=true");
+    input->flush();
+    checkFence(*input, true, 0, "valid pointer and key FIFO writes must complete fence with applied=true");
 
     const int rfd = ::open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     require(rfd >= 0, "opening FIFO for read failed");
@@ -347,18 +395,24 @@ void testInputFifoSecurityAndProtocol() {
     auto full_input = relay::android::makeInputBackend();
     full_input->move(5, 6);
     full_input->pressButton(1);
-    checkFence(*full_input, true, "initial pressButton(1) on empty FIFO should succeed");
+    full_input->flush();
+    checkFence(*full_input, true, 0, "initial pressButton(1) on empty FIFO should succeed");
     bool saw_failure = false;
     for (int i = 0; i < 40000 && !saw_failure; ++i) {
       full_input->move(10 + (i & 7), 20);
+      full_input->flush();
       auto fence = std::make_shared<RecordingFence>();
       full_input->fence(fence);
-      if (!fence->applied) saw_failure = true;
+      if (!fence->applied) {
+        require(fence->dropped == 1, "failed drag move on full FIFO must report dropped=1");
+        saw_failure = true;
+      }
     }
     require(saw_failure, "full FIFO EAGAIN on drag must report fence applied=false");
 
     full_input->releaseButton(1);
-    checkFence(*full_input, false, "releaseButton(1) on full FIFO must report fence applied=false");
+    full_input->flush();
+    checkFence(*full_input, false, 1, "releaseButton(1) on full FIFO must report fence applied=false and dropped=1");
 
     const int full_rfd = ::open(full_fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     require(full_rfd >= 0, "opening full FIFO for drain failed");
@@ -375,7 +429,8 @@ void testInputFifoSecurityAndProtocol() {
     require(head.find("D 5 6\n") == 0, "first queued event must remain intact after EAGAIN");
 
     full_input->releaseButton(1);
-    checkFence(*full_input, true, "retry releaseButton(1) after draining FIFO must succeed");
+    full_input->flush();
+    checkFence(*full_input, true, 0, "retry releaseButton(1) after draining FIFO must succeed");
     const ssize_t rn = ::read(full_rfd, drain, sizeof(drain) - 1);
     ::close(full_rfd);
     require(rn > 0, "expected U event after retry releaseButton(1)");
@@ -540,6 +595,45 @@ void testCaptureRoundtripExtraFdsAndReusedMemfd() {
   const auto f3 = source->capture();
   require(f3.data[0] == 0xCC && f3.data[1] == 0xBB && f3.data[2] == 0xAA && f3.data[3] == 0xFF,
           "settled second memfd frame mismatch");
+
+  {
+    const int mfd_slow = makeMemfd(raw_sz, 0xEE, 0xDD, 0xCC, 0xFF);
+    void* ptr = ::mmap(nullptr, raw_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd_slow, 0);
+    require(ptr != MAP_FAILED, "mmap slow-paint memfd failed");
+    auto* px = static_cast<uint8_t*>(ptr);
+    constexpr int kBands = 14;
+    constexpr int kHeight = 240;
+    constexpr size_t kStride = 320u * 4u;
+    const auto paintBand = [&](int band) {
+      const int y0 = (band * kHeight) / kBands;
+      const int y1 = ((band + 1) * kHeight) / kBands;
+      for (int y = y0; y < y1; ++y) {
+        uint8_t* row = px + static_cast<size_t>(y) * kStride;
+        for (size_t x = 0; x < kStride; x += 4) {
+          row[x + 0] = 0x22; row[x + 1] = 0x44; row[x + 2] = 0x66; row[x + 3] = 0xFF;
+        }
+      }
+    };
+    paintBand(0);
+    sendFds(client, {mfd_slow});
+    require(waitAck(client), "did not receive ack for slow-paint memfd");
+    std::thread painter([&] {
+      for (int b = 1; b < kBands; ++b) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        paintBand(b);
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(48));
+    require(source->drainDamage(), "slow-paint pending settle at 48ms must report damage");
+    const auto f4 = source->capture();
+    painter.join();
+    ::munmap(ptr, raw_sz);
+    ::close(mfd_slow);
+    const size_t last = raw_sz - 4;
+    require(f4.data[0] == 0x66 && f4.data[1] == 0x44 && f4.data[2] == 0x22 && f4.data[3] == 0xFF &&
+            f4.data[last + 0] == 0x66 && f4.data[last + 1] == 0x44 && f4.data[last + 2] == 0x22 && f4.data[last + 3] == 0xFF,
+            "settle capture at 48ms during an 84ms paint must wait for stability instead of latching torn");
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   source.reset();
