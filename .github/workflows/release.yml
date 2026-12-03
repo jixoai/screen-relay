@@ -138,11 +138,12 @@ jobs:
           --with dist-python/screen_relay-*.whl
           python -m unittest discover -s python/tests -v
       - name: Check that the wheel runs the published npm CLI
+        working-directory: ${{ runner.temp }}
         env:
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
-          WHEEL=dist-python/screen_relay-"$VERSION"-py3-none-any.whl
+          WHEEL="$GITHUB_WORKSPACE"/dist-python/screen_relay-"$VERSION"-py3-none-any.whl
           for attempt in 1 2 3 4 5 6; do
             if OUTPUT=$(uvx --from "$WHEEL" screen-relay --version) && [ "$OUTPUT" = "$VERSION" ]; then
               echo "The wheel runs screen-relay $OUTPUT"
