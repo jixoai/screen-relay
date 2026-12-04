@@ -140,9 +140,9 @@ class MicDemandReconciler {
 };
 
 /// Opens the PulseAudio desktop-audio backend: the private session topology in managed sessions,
-/// or the running server's default monitor plus an optional relay microphone when attached. The
-/// capture stream stays open so startOutput delivers at once. Throws std::runtime_error when no
-/// PulseAudio server is reachable.
+/// or the running server's default monitor plus an optional relay microphone when attached, and
+/// throws std::runtime_error when no PulseAudio server is reachable. startOutput and startMicDemand
+/// return false only when the config disables them, and deliver once the server returns.
 std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config);
 
 }

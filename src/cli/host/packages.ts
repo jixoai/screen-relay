@@ -86,6 +86,15 @@ export function installedCheck(family: Family, name: string): string[] {
   }
 }
 
+export type AudioSetup = 'present' | 'install' | 'pipewire';
+
+/** How this host gets its audio server: PulseAudio already installed, PipeWire covering it, or an install still needed. */
+export function audioSetup(family: Family, pulseaudio: boolean, installed: (name: string) => boolean): AudioSetup {
+  if (pulseaudio) return 'present';
+  if (groupPackages(family, ['pipewire']).some(installed)) return 'pipewire';
+  return 'install';
+}
+
 /** The non-interactive install command to paste, with prefix '' or 'sudo '. */
 export function installCommand(family: Family, packages: string[], prefix: string): string {
   const list = packages.join(' ');

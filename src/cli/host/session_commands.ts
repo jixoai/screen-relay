@@ -9,7 +9,7 @@ import { clientFailure, cmdRemoteStatus } from '../client.js';
 import { applyTo, loadConfig } from '../config.js';
 import { emit, Failure, formatReady, formatStarted, formatStatus, formatStopped, nextStep, printNext, printWarning, sessionCommand } from '../output.js';
 import { COMPONENTS, HostArgs, requireHost, spawnCleared, which } from './common.js';
-import { alive, cleanupWaylandRuntime, lock, readSession, reap, stateDir, tail, writePrivateFile, writeSession } from './state.js';
+import { alive, cleanupAudioDir, cleanupWaylandRuntime, lock, readSession, reap, stateDir, tail, writePrivateFile, writeSession } from './state.js';
 import { ensureSetup } from './setup.js';
 import { attaches, connectHost, desktopEnv, Session } from './supervisor.js';
 import { startWatcher } from './watcher.js';
@@ -21,7 +21,9 @@ type Args = HostArgs & Record<string, any>;
 
 async function reapSession(directory: string, session: Record<string, any> | null, signal?: AbortSignal): Promise<boolean> {
   await reap(directory, session, signal);
-  return cleanupWaylandRuntime(session);
+  const wayland = cleanupWaylandRuntime(session);
+  const audio = cleanupAudioDir(session);
+  return wayland || audio;
 }
 
 /** Removes sensitive --ice-server flags from a detached supervisor's argv and returns the environment it starts with. */

@@ -63,6 +63,25 @@ export function cleanupWaylandRuntime(session: SessionData | null): boolean {
   return true;
 }
 
+/** Removes the private audio directory a session created once its identity matches what is saved. */
+export function cleanupAudioDir(session: SessionData | null): boolean {
+  if (!session || typeof session.audioDir !== 'string') return false;
+  const audioDir = session.audioDir;
+  const identity = session.audioIdentity;
+  if (/^\/tmp\/sr-pa-[a-zA-Z0-9]{6}$/.test(audioDir) && identity && typeof process.getuid === 'function') {
+    try {
+      const stat = lstatSync(audioDir, { bigint: true });
+      if (stat.isDirectory() && String(stat.dev) === identity.dev && String(stat.ino) === identity.ino &&
+          String(stat.uid) === identity.uid && stat.uid === BigInt(process.getuid())) {
+        rmSync(audioDir, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+  delete session.audioDir;
+  delete session.audioIdentity;
+  return true;
+}
+
 export function tail(path: string, lines = 20): string {
   try {
     const descriptor = openSync(path, 'r');

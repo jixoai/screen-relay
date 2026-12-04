@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,6 +26,7 @@ constexpr uint32_t mic_target_usec = 60000;
 constexpr uint32_t mic_prebuffer_usec = 20000;
 constexpr uint32_t mic_minimum_usec = 10000;
 constexpr uint32_t mic_ceiling_usec = 120000;
+constexpr uint32_t unload_timeout_usec = 1000000;
 
 const pa_sample_spec capture_format{PA_SAMPLE_S16LE, sample_rate, 2};
 const pa_sample_spec mic_format{PA_SAMPLE_S16LE, sample_rate, 1};
@@ -35,6 +38,14 @@ uint64_t nowMicros() {
 }
 
 void logLine(const std::string& message) { std::fprintf(stderr, "screen-relay audio: %s\n", message.c_str()); }
+
+std::string makeOwnerToken() {
+  std::random_device device;
+  const uint64_t value = (static_cast<uint64_t>(device()) << 32) ^ static_cast<uint64_t>(device());
+  char text[17];
+  std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+  return text;
+}
 
 class LoopLock {
  public:
@@ -59,10 +70,7 @@ class PulseBackend final : public AudioBackend {
   explicit PulseBackend(const AudioBackendConfig& settings);
   ~PulseBackend() override;
 
-  AudioCapabilities capabilities() const override {
-    LoopLock guard(loop);
-    return caps;
-  }
+  AudioCapabilities capabilities() const override { return currentCaps(); }
   bool startOutput(AudioOutputCallback on_pcm, AudioErrorCallback on_error) override;
   void stopOutput() override;
   bool startMicDemand(MicDemandCallback on_demand) override;
@@ -93,9 +101,12 @@ class PulseBackend final : public AudioBackend {
 
   struct UnloadWait {
     PulseBackend* backend;
-    bool done = false;
+    enum class Step { waiting, done, expired };
+    Step step = Step::waiting;
   };
 
+  AudioCapabilities currentCaps() const;
+  void publishCaps(const AudioCapabilities& next);
   void openConnection();
   void becomeReady();
   void loseConnection();
@@ -109,6 +120,7 @@ class PulseBackend final : public AudioBackend {
   void startResolution();
   void resolveManaged();
   void resolveAttached();
+  void listModules();
   void findManagedMic();
   void findAttachedMic();
   void loadAttachedModules();
@@ -117,8 +129,11 @@ class PulseBackend final : public AudioBackend {
   void finishResolution();
   void resolutionFailed(const std::string& reason);
   void micUnavailable(const std::string& reason);
+  void micFailed(const std::string& reason);
   void unloadModule(uint32_t module);
   void unloadModules();
+  void armUnloadDeadline();
+  void cancelUnloadDeadline();
 
   void openCapture();
   void closeCapture();
@@ -145,6 +160,7 @@ class PulseBackend final : public AudioBackend {
   static void onOutputListed(pa_context* context, const pa_source_output_info* info, int eol, void* userdata);
   static void onOutputFetched(pa_context* context, const pa_source_output_info* info, int eol, void* userdata);
   static void onSinkLine(pa_context* context, const pa_sink_info* info, int eol, void* userdata);
+  static void onModuleLine(pa_context* context, const pa_module_info* info, int eol, void* userdata);
   static void onManagedMicSource(pa_context* context, const pa_source_info* info, int eol, void* userdata);
   static void onAttachedSource(pa_context* context, const pa_source_info* info, int eol, void* userdata);
   static void onMicSinkLine(pa_context* context, const pa_sink_info* info, int eol, void* userdata);
@@ -152,15 +168,23 @@ class PulseBackend final : public AudioBackend {
   static void onRemapSourceLoaded(pa_context* context, uint32_t index, void* userdata);
   static void onRemapMicIndex(pa_context* context, const pa_source_info* info, int eol, void* userdata);
   static void onModuleUnloaded(pa_context* context, int success, void* userdata);
+  static void onModuleUnloadState(pa_operation* operation, void* userdata);
+  static void onUnloadTimeout(pa_mainloop_api* api, pa_time_event* event, const struct timeval* tv, void* userdata);
 
   AudioBackendConfig config;
+  mutable std::mutex caps_mutex;
   AudioCapabilities caps;
+  std::string owner_token;
+  std::string mic_sink_parameters;
+  std::string mic_source_parameters;
   pa_threaded_mainloop* loop = nullptr;
   pa_context* ctx = nullptr;
   pa_stream* capture = nullptr;
   pa_stream* mic = nullptr;
   pa_time_event* retry = nullptr;
   pa_time_event* deadline = nullptr;
+  pa_time_event* unload_deadline = nullptr;
+  UnloadWait* unload_wait = nullptr;
   Link link = Link::connecting;
   Startup* startup = nullptr;
   std::string capture_source;
@@ -175,6 +199,13 @@ class PulseBackend final : public AudioBackend {
 };
 
 PulseBackend::PulseBackend(const AudioBackendConfig& settings) : config(settings) {
+  owner_token = makeOwnerToken();
+  mic_sink_parameters = std::string("sink_name=") + mic_sink +
+                        " rate=48000 channels=1 sink_properties=\"device.description=screen-relay-mic-input screen-relay.owner=" +
+                        owner_token + "\"";
+  mic_source_parameters = std::string("source_name=") + mic_source + " master=" + mic_sink +
+                          ".monitor channels=1 source_properties=\"device.description=screen-relay-microphone screen-relay.owner=" +
+                          owner_token + "\"";
   loop = pa_threaded_mainloop_new();
   if (!loop) throw std::runtime_error("PulseAudio is unavailable: cannot create a main loop");
   if (pa_threaded_mainloop_start(loop) < 0) {
@@ -217,9 +248,19 @@ PulseBackend::~PulseBackend() {
   loop = nullptr;
 }
 
+AudioCapabilities PulseBackend::currentCaps() const {
+  const std::lock_guard<std::mutex> guard(caps_mutex);
+  return caps;
+}
+
+void PulseBackend::publishCaps(const AudioCapabilities& next) {
+  const std::lock_guard<std::mutex> guard(caps_mutex);
+  caps = next;
+}
+
 bool PulseBackend::startOutput(AudioOutputCallback pcm, AudioErrorCallback error) {
   LoopLock guard(loop);
-  if (!caps.output) return false;
+  if (!config.enable_output) return false;
   on_pcm = std::move(pcm);
   on_error = std::move(error);
   if (ctx && link == Link::ready && !capture && !capture_source.empty()) openCapture();
@@ -234,9 +275,9 @@ void PulseBackend::stopOutput() {
 
 bool PulseBackend::startMicDemand(MicDemandCallback callback) {
   LoopLock guard(loop);
-  if (!caps.microphone) return false;
+  if (!config.enable_mic) return false;
   on_demand = std::move(callback);
-  if (ctx && link == Link::ready && !mic) openMic();
+  if (ctx && link == Link::ready && !mic && currentCaps().microphone) openMic();
   return true;
 }
 
@@ -303,6 +344,11 @@ void PulseBackend::loseConnection() {
   reconciler.disconnected();
   publishDemand();
   modules.clear();
+  AudioCapabilities next = currentCaps();
+  next.output = false;
+  next.microphone = false;
+  next.mic_demand = false;
+  publishCaps(next);
   link = Link::retrying;
   if (startup) {
     startup->outcome = Boot::failed;
@@ -376,7 +422,6 @@ void PulseBackend::startResolution() {
   scan = SinkScan{};
   mic_index = PA_INVALID_INDEX;
   capture_source.clear();
-  caps = AudioCapabilities{};
   if (config.attached_display) {
     resolveAttached();
   } else {
@@ -398,7 +443,15 @@ void PulseBackend::resolveAttached() {
     finishResolution();
     return;
   }
-  findAttachedMic();
+  listModules();
+}
+
+void PulseBackend::listModules() {
+  if (pa_operation* operation = pa_context_get_module_info_list(ctx, &PulseBackend::onModuleLine, this)) {
+    pa_operation_unref(operation);
+  } else {
+    micUnavailable("cannot list the PulseAudio modules");
+  }
 }
 
 void PulseBackend::onSinkLine(pa_context*, const pa_sink_info* info, int eol, void* userdata) {
@@ -424,6 +477,25 @@ void PulseBackend::onSinkLine(pa_context*, const pa_sink_info* info, int eol, vo
     return;
   }
   backend->findManagedMic();
+}
+
+void PulseBackend::onModuleLine(pa_context*, const pa_module_info* info, int eol, void* userdata) {
+  auto* backend = static_cast<PulseBackend*>(userdata);
+  if (eol == 0) {
+    if (!info || !info->name || !info->argument) return;
+    if (std::strcmp(info->name, "module-null-sink") == 0 && backend->mic_sink_parameters == info->argument) {
+      backend->modules.push_back(info->index);
+    } else if (std::strcmp(info->name, "module-remap-source") == 0 && backend->mic_source_parameters == info->argument) {
+      backend->modules.push_back(info->index);
+    }
+    return;
+  }
+  if (backend->link != Link::ready) return;
+  if (eol < 0) {
+    backend->micUnavailable("cannot list the PulseAudio modules");
+    return;
+  }
+  backend->findAttachedMic();
 }
 
 void PulseBackend::findManagedMic() {
@@ -471,10 +543,8 @@ void PulseBackend::onAttachedSource(pa_context*, const pa_source_info* info, int
 }
 
 void PulseBackend::loadAttachedModules() {
-  if (pa_operation* operation = pa_context_load_module(
-          ctx, "module-null-sink",
-          "sink_name=relay_mic_sink rate=48000 channels=1 sink_properties=device.description=screen-relay-mic-input",
-          &PulseBackend::onNullSinkLoaded, this)) {
+  if (pa_operation* operation =
+          pa_context_load_module(ctx, "module-null-sink", mic_sink_parameters.c_str(), &PulseBackend::onNullSinkLoaded, this)) {
     pa_operation_unref(operation);
   } else {
     micUnavailable("cannot load the relay microphone sink");
@@ -489,10 +559,9 @@ void PulseBackend::onNullSinkLoaded(pa_context*, uint32_t index, void* userdata)
     return;
   }
   backend->modules.push_back(index);
-  if (pa_operation* operation = pa_context_load_module(
-          backend->ctx, "module-remap-source",
-          "source_name=relay_mic master=relay_mic_sink.monitor channels=1 source_properties=device.description=screen-relay-microphone",
-          &PulseBackend::onRemapSourceLoaded, backend)) {
+  if (pa_operation* operation =
+          pa_context_load_module(backend->ctx, "module-remap-source", backend->mic_source_parameters.c_str(),
+                                 &PulseBackend::onRemapSourceLoaded, backend)) {
     pa_operation_unref(operation);
   } else {
     backend->unloadModule(index);
@@ -557,27 +626,29 @@ void PulseBackend::onMicSinkLine(pa_context*, const pa_sink_info* info, int eol,
 
 void PulseBackend::finishResolution() {
   scan = SinkScan{};
-  caps = AudioCapabilities{};
-  caps.output = config.enable_output && !capture_source.empty();
-  caps.microphone = config.enable_mic && mic_index != PA_INVALID_INDEX;
-  caps.mic_demand = caps.microphone;
-  caps.loopback_mix = config.attached_display;
-  caps.sample_rate = sample_rate;
+  AudioCapabilities next;
+  next.output = config.enable_output && !capture_source.empty();
+  next.microphone = config.enable_mic && mic_index != PA_INVALID_INDEX;
+  next.mic_demand = next.microphone;
+  next.loopback_mix = config.attached_display;
+  next.sample_rate = sample_rate;
+  publishCaps(next);
   if (startup) {
     startup->outcome = Boot::resolved;
     pa_threaded_mainloop_signal(loop, 0);
   }
-  if (caps.output && !capture) openCapture();
-  if (on_demand && caps.microphone && !mic) openMic();
+  if (next.output && !capture) openCapture();
+  if (on_demand && next.microphone && !mic) openMic();
 }
 
 void PulseBackend::resolutionFailed(const std::string& reason) {
   scan = SinkScan{};
   mic_index = PA_INVALID_INDEX;
   capture_source.clear();
-  caps = AudioCapabilities{};
-  caps.loopback_mix = config.attached_display;
-  caps.sample_rate = sample_rate;
+  AudioCapabilities next;
+  next.loopback_mix = config.attached_display;
+  next.sample_rate = sample_rate;
+  publishCaps(next);
   logLine(reason);
   if (startup) {
     startup->outcome = Boot::failed;
@@ -596,6 +667,16 @@ void PulseBackend::micUnavailable(const std::string& reason) {
   finishResolution();
 }
 
+void PulseBackend::micFailed(const std::string& reason) {
+  logLine(reason);
+  closeMic();
+  stopWatcher();
+  AudioCapabilities next = currentCaps();
+  next.microphone = false;
+  next.mic_demand = false;
+  publishCaps(next);
+}
+
 void PulseBackend::unloadModule(uint32_t module) {
   const auto at = std::find(modules.begin(), modules.end(), module);
   if (at != modules.end()) modules.erase(at);
@@ -608,22 +689,63 @@ void PulseBackend::unloadModules() {
     modules.clear();
     return;
   }
+  UnloadWait wait{this};
+  unload_wait = &wait;
+  armUnloadDeadline();
   for (uint32_t module : modules) {
-    UnloadWait waiting{this};
-    pa_operation* operation = pa_context_unload_module(ctx, module, &PulseBackend::onModuleUnloaded, &waiting);
+    if (wait.step != UnloadWait::Step::waiting) break;
+    if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(ctx))) break;
+    pa_operation* operation = pa_context_unload_module(ctx, module, &PulseBackend::onModuleUnloaded, &wait);
     if (!operation) continue;
-    while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING && !waiting.done) {
+    pa_operation_set_state_callback(operation, &PulseBackend::onModuleUnloadState, &wait);
+    while (wait.step == UnloadWait::Step::waiting && pa_operation_get_state(operation) == PA_OPERATION_RUNNING &&
+           PA_CONTEXT_IS_GOOD(pa_context_get_state(ctx))) {
       pa_threaded_mainloop_wait(loop);
     }
+    if (pa_operation_get_state(operation) == PA_OPERATION_RUNNING) {
+      pa_operation_set_state_callback(operation, nullptr, nullptr);
+      pa_operation_cancel(operation);
+    }
     pa_operation_unref(operation);
+    if (wait.step == UnloadWait::Step::done) wait.step = UnloadWait::Step::waiting;
   }
+  unload_wait = nullptr;
+  cancelUnloadDeadline();
   modules.clear();
+}
+
+void PulseBackend::armUnloadDeadline() {
+  if (unload_deadline) return;
+  pa_mainloop_api* api = pa_threaded_mainloop_get_api(loop);
+  struct timeval when;
+  pa_gettimeofday(&when);
+  pa_timeval_add(&when, unload_timeout_usec);
+  unload_deadline = api->time_new(api, &when, &PulseBackend::onUnloadTimeout, this);
+}
+
+void PulseBackend::cancelUnloadDeadline() {
+  if (!unload_deadline) return;
+  pa_threaded_mainloop_get_api(loop)->time_free(unload_deadline);
+  unload_deadline = nullptr;
 }
 
 void PulseBackend::onModuleUnloaded(pa_context*, int, void* userdata) {
   auto* waiting = static_cast<UnloadWait*>(userdata);
-  waiting->done = true;
+  waiting->step = UnloadWait::Step::done;
   pa_threaded_mainloop_signal(waiting->backend->loop, 0);
+}
+
+void PulseBackend::onModuleUnloadState(pa_operation*, void* userdata) {
+  auto* waiting = static_cast<UnloadWait*>(userdata);
+  pa_threaded_mainloop_signal(waiting->backend->loop, 0);
+}
+
+void PulseBackend::onUnloadTimeout(pa_mainloop_api* api, pa_time_event* event, const struct timeval*, void* userdata) {
+  auto* backend = static_cast<PulseBackend*>(userdata);
+  api->time_free(event);
+  backend->unload_deadline = nullptr;
+  if (backend->unload_wait) backend->unload_wait->step = UnloadWait::Step::expired;
+  pa_threaded_mainloop_signal(backend->loop, 0);
 }
 
 void PulseBackend::openCapture() {
@@ -637,7 +759,8 @@ void PulseBackend::openCapture() {
   pa_buffer_attr attributes{};
   attributes.maxlength = static_cast<uint32_t>(-1);
   attributes.fragsize = static_cast<uint32_t>(pa_usec_to_bytes(capture_fragment_usec, &capture_format));
-  if (pa_stream_connect_record(capture, capture_source.c_str(), &attributes, PA_STREAM_ADJUST_LATENCY) < 0) {
+  if (pa_stream_connect_record(capture, capture_source.c_str(), &attributes,
+                               static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE)) < 0) {
     reportError(std::string("cannot record desktop audio: ") + pa_strerror(pa_context_errno(ctx)));
     closeCapture();
   }
@@ -664,6 +787,10 @@ void PulseBackend::readCapture() {
     const void* data = nullptr;
     size_t bytes = 0;
     if (pa_stream_peek(stream, &data, &bytes) < 0) {
+      if (!ctx || !PA_CONTEXT_IS_GOOD(pa_context_get_state(ctx))) {
+        closeCapture();
+        return;
+      }
       reportError(std::string("cannot read desktop audio: ") +
                   pa_strerror(ctx ? pa_context_errno(ctx) : PA_ERR_UNKNOWN));
       closeCapture();
@@ -681,6 +808,10 @@ void PulseBackend::onCaptureStateChanged(pa_stream* stream, void* userdata) {
   auto* backend = static_cast<PulseBackend*>(userdata);
   if (backend->capture != stream || backend->link != Link::ready) return;
   if (pa_stream_get_state(stream) != PA_STREAM_FAILED) return;
+  if (!backend->ctx || !PA_CONTEXT_IS_GOOD(pa_context_get_state(backend->ctx))) {
+    backend->closeCapture();
+    return;
+  }
   backend->reportError(std::string("desktop audio capture stopped: ") +
                        pa_strerror(backend->ctx ? pa_context_errno(backend->ctx) : PA_ERR_UNKNOWN));
   backend->closeCapture();
@@ -689,8 +820,7 @@ void PulseBackend::onCaptureStateChanged(pa_stream* stream, void* userdata) {
 void PulseBackend::openMic() {
   mic = pa_stream_new(ctx, "screen-relay microphone", &mic_format, nullptr);
   if (!mic) {
-    reportError("cannot create the microphone playback stream");
-    stopWatcher();
+    micFailed("cannot create the microphone playback stream");
     return;
   }
   pa_stream_set_state_callback(mic, &PulseBackend::onMicStateChanged, this);
@@ -700,10 +830,10 @@ void PulseBackend::openMic() {
   attributes.prebuf = static_cast<uint32_t>(pa_usec_to_bytes(mic_prebuffer_usec, &mic_format));
   attributes.minreq = static_cast<uint32_t>(pa_usec_to_bytes(mic_minimum_usec, &mic_format));
   attributes.fragsize = static_cast<uint32_t>(-1);
-  if (pa_stream_connect_playback(mic, mic_sink, &attributes, PA_STREAM_ADJUST_LATENCY, nullptr, nullptr) < 0) {
-    reportError(std::string("cannot open the microphone stream: ") + pa_strerror(pa_context_errno(ctx)));
-    closeMic();
-    stopWatcher();
+  if (pa_stream_connect_playback(mic, mic_sink, &attributes,
+                                 static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE), nullptr,
+                                 nullptr) < 0) {
+    micFailed(std::string("cannot open the microphone stream: ") + pa_strerror(pa_context_errno(ctx)));
     return;
   }
   startWatcher();
@@ -722,10 +852,8 @@ void PulseBackend::onMicStateChanged(pa_stream* stream, void* userdata) {
   auto* backend = static_cast<PulseBackend*>(userdata);
   if (backend->mic != stream || backend->link != Link::ready) return;
   if (pa_stream_get_state(stream) != PA_STREAM_FAILED) return;
-  backend->reportError(std::string("the microphone stream stopped: ") +
-                       pa_strerror(backend->ctx ? pa_context_errno(backend->ctx) : PA_ERR_UNKNOWN));
-  backend->closeMic();
-  backend->stopWatcher();
+  backend->micFailed(std::string("the microphone stream stopped: ") +
+                     pa_strerror(backend->ctx ? pa_context_errno(backend->ctx) : PA_ERR_UNKNOWN));
 }
 
 void PulseBackend::startWatcher() {
@@ -870,6 +998,10 @@ void PulseBackend::reportError(const std::string& message) {
 void PulseBackend::onContextState(pa_context* context, void* userdata) {
   auto* backend = static_cast<PulseBackend*>(userdata);
   if (backend->ctx != context) return;
+  if (backend->link == Link::closing) {
+    pa_threaded_mainloop_signal(backend->loop, 0);
+    return;
+  }
   switch (pa_context_get_state(context)) {
     case PA_CONTEXT_READY:
       backend->becomeReady();

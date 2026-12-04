@@ -7,7 +7,7 @@ import { createClient } from '../../sdk/index.js';
 import { BACKENDS, backendValue } from '../config.js';
 import { Failure, nextFor, sessionCommand } from '../output.js';
 import { engineDirectory, HostArgs, isLinux, LAUNCHER_DIR, run, spawnCleared, which } from './common.js';
-import { cleanupWaylandRuntime, identity, SessionData, sweep, tail, writePrivateFile, writeSession } from './state.js';
+import { cleanupAudioDir, cleanupWaylandRuntime, identity, SessionData, sweep, tail, writePrivateFile, writeSession } from './state.js';
 import { engineEnvironment, engineWorkingDirectory } from './windows.js';
 
 export const BACKEND_PROGRAMS = {
@@ -54,6 +54,7 @@ export type SessionArgs = HostArgs & {
 };
 
 type EngineTarget = { url: string; token?: string | null; certificate?: string | null; connect?: string | null };
+type AudioPlan = 'private' | 'isolated';
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const OPTIONAL_COMPONENTS = new Set(['audio']);
 
@@ -144,31 +145,33 @@ export function pulseScript(directory: string): string {
   ].join('\n') + '\n';
 }
 
-/** The environment that points desktop apps and the engine at the private PulseAudio daemon. */
+/** The environment that points desktop apps and the engine at the session's private PulseAudio socket, or at nothing when no daemon listens there. */
 export function pulseEnvironment(directory: string): Record<string, string> {
-  const environment: Record<string, string> = {
+  const config = join(directory, 'asound.conf');
+  return {
     PULSE_SERVER: `unix:${join(directory, 'native')}`,
     PULSE_SINK: 'relay_speaker',
     PULSE_SOURCE: 'relay_mic',
     PULSE_COOKIE: join(directory, 'cookie'),
+    ALSA_CONFIG_PATH: existsSync('/usr/share/alsa/alsa.conf') ? `/usr/share/alsa/alsa.conf:${config}` : config,
   };
-  if (existsSync('/usr/share/alsa/alsa.conf') && !directory.includes(':') && !/\s/.test(directory)) {
-    environment.ALSA_CONFIG_PATH = `/usr/share/alsa/alsa.conf:${join(directory, 'asound.conf')}`;
-  }
-  return environment;
 }
 
-/** Starts the session's private PulseAudio daemon and resolves once its native socket exists. */
+/** Writes the ALSA config that sends desktop audio to the session's PulseAudio server, or to silence when it is isolated. */
+export function writeAudioConfig(directory: string, plan: AudioPlan): void {
+  writeFileSync(join(directory, 'asound.conf'), plan === 'private'
+    ? 'pcm.!default { type pulse }\nctl.!default { type pulse }\n'
+    : 'pcm.!default { type null }\n');
+}
+
+/** Starts the session's private PulseAudio daemon in an existing directory and resolves once its native socket exists. */
 export async function startPulse(
   start: (command: string[], options: SpawnOptions) => ChildProcess,
   directory: string,
   signal?: AbortSignal,
   timeout = 5000,
 ): Promise<ChildProcess> {
-  rmSync(directory, { recursive: true, force: true });
-  mkdirSync(directory, { mode: 0o700 });
   writeFileSync(join(directory, 'pulse.pa'), pulseScript(directory));
-  writeFileSync(join(directory, 'asound.conf'), 'pcm.!default { type pulse }\nctl.!default { type pulse }\n');
   const child = start(['pulseaudio', '-n', '-F', join(directory, 'pulse.pa'), '--daemonize=no', '--use-pid-file=no', '--exit-idle-time=-1'], {
     env: { ...process.env, PULSE_RUNTIME_PATH: join(directory, 'runtime'), PULSE_STATE_PATH: join(directory, 'state') },
   });
@@ -208,6 +211,12 @@ export function displaySize(env: NodeJS.ProcessEnv): string | null {
 export function connectHost(bind?: string | null): string | null {
   if (!bind || ['127.0.0.1', '0.0.0.0', '::'].includes(bind)) return null;
   return bind;
+}
+
+function audioPlan(args: SessionArgs, backend: string, attached: boolean): AudioPlan | null {
+  if (attached || (backend !== 'x11' && backend !== 'wayland')) return null;
+  if (args['audio-output'] === 'off' && args.mic === 'off') return 'isolated';
+  return which('pulseaudio') ? 'private' : 'isolated';
 }
 
 export class Session {
@@ -372,6 +381,21 @@ export class Session {
     let desktopCommand = needs.desktopCommand;
     if (desktopCommand.length && !this.args.display && !ownBus && which('dbus-run-session')) desktopCommand = ['dbus-run-session', '--', ...desktopCommand];
     if (missing.length) throw new Failure('missing_dependency', `Missing ${missing.join(', ')}`, `Run \`${installCommand(backend)}\`, or check with \`${backend === 'wayland' ? 'SCREEN_RELAY_BACKEND=wayland ' : ''}screen-relay doctor\`.`);
+    const audio = audioPlan(this.args, backend, attached);
+    if (audio) {
+      const audioDir = mkdtempSync('/tmp/sr-pa-');
+      const audioStat = lstatSync(audioDir, { bigint: true });
+      writeAudioConfig(audioDir, audio);
+      Object.assign(this.env, pulseEnvironment(audioDir));
+      this.save({ audioDir, audioIdentity: { dev: String(audioStat.dev), ino: String(audioStat.ino), uid: String(audioStat.uid) } });
+      if (audio === 'private') {
+        try {
+          await startPulse((command, options) => this.spawn('audio', command, { ...options, env: { ...options.env, ...this.env } }), audioDir, this.args.signal);
+        } catch (error) {
+          if (this.args.signal?.aborted) throw error;
+        }
+      }
+    }
     let resolution: string | null;
     if (attaches(backend)) {
       resolution = null;
@@ -400,19 +424,6 @@ export class Session {
       resolution = this.args.resolution;
     }
     if (ownBus) await this.startBus();
-    if (!attached && (backend === 'x11' || backend === 'wayland') && !(this.args['audio-output'] === 'off' && this.args.mic === 'off')) {
-      const pulse = join(this.dir, 'pulse');
-      if (Buffer.byteLength(join(pulse, 'native')) <= 100) {
-        Object.assign(this.env, pulseEnvironment(pulse));
-        if (which('pulseaudio')) {
-          try {
-            await startPulse((command, options) => this.spawn('audio', command, { ...options, env: { ...options.env, ...this.env } }), pulse, this.args.signal);
-          } catch (error) {
-            if (this.args.signal?.aborted) throw error;
-          }
-        }
-      }
-    }
     if (desktop === 'xfce' && !this.args.display) writeCompositing(this.env.XDG_CONFIG_HOME, compositing(this.args.compositor, this.args.fps));
     const environment: Record<string, string> = {};
     for (const key of ['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ICEAUTHORITY', 'PULSE_SERVER', 'PULSE_SINK', 'PULSE_SOURCE', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH']) {
@@ -550,7 +561,7 @@ export class Session {
     }
     await sweep(this.dir);
     try { rmSync(join(this.dir, 'ice-servers'), { force: true }); } catch {}
-    try { rmSync(join(this.dir, 'pulse'), { recursive: true, force: true }); } catch {}
+    cleanupAudioDir(this.data);
     if (this.runtimeDir) {
       cleanupWaylandRuntime(this.data);
       delete this.env.XDG_RUNTIME_DIR;

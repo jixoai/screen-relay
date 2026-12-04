@@ -18,7 +18,19 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'packages.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { detectFamily, installedCheck, packagesFor, rows } = await import(pathToFileURL(bundlePath).href);
+const { audioSetup, detectFamily, installedCheck, packagesFor, rows } = await import(pathToFileURL(bundlePath).href);
+const setupBundle = buildSync({
+  entryPoints: [join(root, 'src/cli/host/setup.ts')],
+  bundle: true,
+  external: ['yaml'],
+  platform: 'node',
+  format: 'esm',
+  banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
+  write: false,
+});
+const setupPath = join(directory, 'setup.mjs');
+writeFileSync(setupPath, setupBundle.outputFiles[0].contents);
+const { audioAction } = await import(pathToFileURL(setupPath).href);
 
 test('detectFamily maps os-release ID and ID_LIKE to a package family', () => {
   const cases = [
@@ -51,6 +63,25 @@ test('packagesFor resolves the audio and pipewire names on every family', () => 
   }
   assert.deepEqual(packagesFor('apt', ['pipewire-audio']), ['pipewire-audio']);
   assert.deepEqual(packagesFor('dnf', ['pipewire-audio']), []);
+});
+
+test('audioSetup reports present, an install, or PipeWire on every family', () => {
+  assert.equal(audioSetup('apt', true, () => false), 'present');
+  assert.equal(audioSetup('apt', false, () => false), 'install');
+  assert.equal(audioSetup('apt', false, (name) => name === 'pipewire-pulse'), 'pipewire');
+  assert.equal(audioSetup('dnf', false, (name) => name === 'pipewire-pulseaudio'), 'pipewire');
+  assert.equal(audioSetup('pacman', false, (name) => name === 'pipewire-pulse'), 'pipewire');
+  assert.equal(audioSetup('apk', false, (name) => name === 'pipewire-pulse'), 'pipewire');
+});
+
+test('audioAction decides when install and up touch audio', () => {
+  assert.equal(audioAction('ready', 'install', 'install', true), 'install');
+  assert.equal(audioAction('ready', 'install', 'up', true), 'none');
+  assert.equal(audioAction('needs-build', 'install', 'up', false), 'ask');
+  assert.equal(audioAction('ready', 'pipewire', 'install', true), 'skip-pipewire');
+  assert.equal(audioAction('needs-packages', 'install', 'up', true), 'install');
+  assert.equal(audioAction('needs-build', 'present', 'up', false), 'none');
+  assert.equal(audioAction('needs-build', 'unsupported', 'install', true), 'none');
 });
 
 test('installedCheck returns the per-family probe argv', () => {

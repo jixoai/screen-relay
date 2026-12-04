@@ -11,7 +11,7 @@ import { DEFAULT_PORT, clearedCommand, isLinux, run, spawnCleared, which } from 
 import type { HostArgs } from './common.js';
 import { detectFamily, installCommand as packageCommand, packagesFor, type Family } from './packages.js';
 import { stateDir } from './state.js';
-import { BACKEND_PROGRAMS, findEngine, installCommand, resolveBackend, startPulse, startXvfb, xQuery } from './supervisor.js';
+import { BACKEND_PROGRAMS, findEngine, installCommand, resolveBackend, startPulse, startXvfb, writeAudioConfig, xQuery } from './supervisor.js';
 import { engineEnvironment, engineWorkingDirectory, MSYS2_ROOT, msys2Fix, msys2Installation, windowsSessionId } from './windows.js';
 
 const TINY_SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
@@ -204,6 +204,7 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
         const scratch = mkdtempSync(join(tmpdir(), 'relay-audio-'));
         const children: ChildProcess[] = [];
         try {
+          writeAudioConfig(scratch, 'private');
           await startPulse((command, options) => {
             const child = spawnCleared(command, { ...options, detached: true });
             children.push(child);
