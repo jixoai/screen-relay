@@ -193,18 +193,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.5'
           enable-cache: false
           python-version: '3.15'
+      - name: Check that the launcher ships the repository license
+        run: cmp ../LICENSE LICENSE
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked ty check
       - run: uv run --locked python -m unittest discover -s tests -v
 
   python-windows:
-    name: Python launcher (Windows)
+    name: Python launcher (Windows, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.15']
     runs-on: windows-2025
     timeout-minutes: 10
     defaults:
@@ -221,7 +230,7 @@ jobs:
         with:
           version: '0.13.5'
           enable-cache: false
-          python-version: '3.15'
+          python-version: ${{ matrix.python }}
       - run: uv run --locked python -m unittest discover -s tests -v
 
   smoke:
