@@ -242,6 +242,7 @@ int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, boo
   configureStreamSocket(wsi);
 #endif
   if (socket != Socket::watch) { input_viewer = wsi; input->resetLocks(); }
+  *target = ViewerSlot{};
   target->viewer = wsi;
   target->sub = std::move(sub);
   target->width = width;
@@ -262,8 +263,7 @@ void Server::endStream(lws* wsi, bool handoff) {
     hub.detach(slot->sub->id);
     slot->sub.reset();
   }
-  slot->viewer = nullptr;
-  slot->width = slot->height = 0;
+  *slot = ViewerSlot{};
 #ifdef RELAY_RTC
   if (handoff) assignRtcInput();
 #else
