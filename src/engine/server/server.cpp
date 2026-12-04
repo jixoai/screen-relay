@@ -1243,10 +1243,12 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           TrackMask mask;
           if (!trackMask(entry.mask, mask)) continue;
           s->applyTracks(active.sub, mask);
-          if (mask.release_input && active.lease == Server::InputLease::held) {
+          if (mask.release_input) {
+            if (active.lease == Server::InputLease::held) {
+              s->release();
+              if (s->input) s->input->cancel();
+            }
             active.lease = Server::InputLease::released;
-            s->release();
-            if (s->input) s->input->cancel();
           } else if (!mask.release_input && active.lease != Server::InputLease::held && !s->holdsInput() &&
                      active.can_input) {
             active.lease = Server::InputLease::held;
@@ -1254,7 +1256,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           }
           s->syncInputOwner();
         }
-        if (active.sub->audio_format != AudioFormat::none) {
+        if (active.sub->audio_format != AudioFormat::none || active.session->micNegotiated()) {
           const auto status = s->hub.audioStatus(active.sub);
           if (status.revision != active.audio_status.revision || status.flags != active.audio_status.flags) {
             active.session->pushAudioState(active.sub->generation, status.flags, status.revision);
