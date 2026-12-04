@@ -600,6 +600,77 @@ void hubTests() {
     require(audio->stop_outputs.load() == 1, "stopAudio must stop output once");
     require(audio->mic_stops.load() == 1, "stopAudio must stop mic demand once");
   }
+
+  {
+    TestHub h;
+    h.start();
+    auto audio = std::make_shared<FakeAudioState>();
+    audio->caps.output = true;
+    audio->caps.microphone = true;
+    audio->caps.mic_demand = true;
+    std::string error;
+    require(h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error), "refresh startAudio failed");
+    auto sub = h.hub->attach(SubscriberRole::controller, 18, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
+    require(sub != nullptr, "refresh subscriber attach failed");
+    require(h.hub->audioState() == HubState::streaming, "audio must stream before the outage");
+    h.hub->setInputOwner(sub->id);
+    audio->on_demand(true);
+    require(h.hub->micState() == MicState::demanded, "the mic must be demanded before the outage");
+    const uint16_t before_outage = h.hub->audioStatus(sub).revision;
+
+    audio->caps.output = false;
+    audio->caps.microphone = false;
+    h.hub->refreshAudioCapabilities();
+    const auto outage = h.hub->audioStatus(sub);
+    require(outage.revision > before_outage, "an availability change must bump the revision");
+    require((outage.flags & audio_state_output) == 0, "output must clear during the outage");
+    require((outage.flags & audio_state_mic) == 0, "the mic must clear during the outage");
+    require((outage.flags & audio_state_mic_demand) == 0, "mic demand must clear during the outage");
+    const auto outage_caps = h.hub->audioCapabilities();
+    require(!outage_caps.output && !outage_caps.microphone, "capabilities must report the outage");
+    require(h.hub->audioState() == HubState::streaming, "the outage must not demote audio");
+    require(h.hub->micState() == MicState::demanded, "the outage must not demote the mic");
+    const std::vector<uint8_t> mic(1920, 0);
+    require(h.hub->writeMic(sub, AudioFormat::pcm, mic.data(), mic.size()) == MicResult::dropped,
+            "mic writes must be dropped during the outage");
+
+    audio->caps.output = true;
+    audio->caps.microphone = true;
+    h.hub->refreshAudioCapabilities();
+    const auto recovered = h.hub->audioStatus(sub);
+    require(recovered.revision > outage.revision, "recovery must bump the revision");
+    require((recovered.flags & audio_state_output) != 0, "output must return after recovery");
+    require((recovered.flags & audio_state_mic) != 0, "the mic must return after recovery");
+    require((recovered.flags & audio_state_mic_demand) != 0, "mic demand must return after recovery");
+    const auto recovered_caps = h.hub->audioCapabilities();
+    require(recovered_caps.output && recovered_caps.microphone, "capabilities must report recovery");
+    h.hub->refreshAudioCapabilities();
+    require(h.hub->audioStatus(sub).revision == recovered.revision,
+            "an unchanged refresh must not bump the revision");
+  }
+
+  {
+    TestHub h;
+    h.start();
+    auto audio = std::make_shared<FakeAudioState>();
+    std::string error;
+    require(h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error),
+            "startAudio must accept a backend that reports no audio yet");
+    require(h.hub->audioState() == HubState::stopped, "audio must stay stopped without backend capabilities");
+    require(h.hub->micState() == MicState::unavailable, "the mic must stay unavailable without backend capabilities");
+    require(audio->mic_starts.load() == 0, "startMicDemand must not run without microphone capability");
+    auto sub = h.hub->attach(SubscriberRole::watch, 19, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
+    require(sub != nullptr, "late-capability subscriber attach failed");
+    require(h.hub->audioState() == HubState::stopped, "a subscriber must not stream without backend output");
+
+    audio->caps.output = true;
+    audio->caps.microphone = true;
+    h.hub->refreshAudioCapabilities();
+    require(h.hub->audioState() == HubState::streaming, "output must start once the backend reports it");
+    require(audio->start_outputs.load() == 1, "refresh must start output once");
+    require(h.hub->micState() == MicState::idle, "the mic must promote to idle once reported");
+    require(audio->mic_starts.load() == 1, "refresh must start mic demand once");
+  }
 }
 }  // namespace
 

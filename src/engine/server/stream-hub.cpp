@@ -725,10 +725,6 @@ bool StreamHub::startAudio(std::unique_ptr<AudioBackend> backend, std::string& e
       error = "audio already started";
       return false;
     }
-    if (!caps.output && !caps.microphone) {
-      error = "audio backend has no output or microphone";
-      return false;
-    }
     audio_backend_ = std::move(backend);
     audio_caps_ = caps;
     if (caps.output) audio_state_ = HubState::idle;
@@ -775,6 +771,33 @@ void StreamHub::stopAudio() {
   audio_pipeline_.resetOutput();
 }
 
+void StreamHub::refreshAudioCapabilities() {
+  if (!audio_backend_) return;
+  const AudioCapabilities caps = audio_backend_->capabilities();
+  bool start_mic = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_caps_.output == caps.output && audio_caps_.microphone == caps.microphone &&
+        audio_caps_.mic_demand == caps.mic_demand && audio_caps_.loopback_mix == caps.loopback_mix) {
+      return;
+    }
+    audio_caps_ = caps;
+    if (audio_state_ == HubState::stopped && caps.output) audio_state_ = HubState::idle;
+    if (mic_state_ == MicState::unavailable && caps.microphone) {
+      mic_state_ = MicState::idle;
+      start_mic = true;
+    }
+    bumpAudioRevisionLocked();
+  }
+  if (start_mic &&
+      !audio_backend_->startMicDemand([this](bool demanded) { onMicDemand(demanded); })) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mic_state_ = MicState::unavailable;
+  }
+  reconcileAudioOutput();
+  if (wake_) wake_();
+}
+
 void StreamHub::setInputOwner(uint64_t subscriber_id) {
   bool reset = false;
   bool flush = false;
@@ -804,6 +827,7 @@ MicResult StreamHub::writeMic(const std::shared_ptr<Subscriber>& sub, AudioForma
     if (!sub || sub->state == ViewerState::disconnected) return MicResult::dropped;
     if (sub->id != input_owner_id_) return MicResult::dropped;
     if (mic_state_ == MicState::unavailable) return MicResult::dropped;
+    if (!audio_caps_.microphone) return MicResult::dropped;
     if (format == AudioFormat::none) return MicResult::dropped;
   }
   std::vector<int16_t> samples;
@@ -976,9 +1000,15 @@ AudioStatus StreamHub::audioStatus(const std::shared_ptr<Subscriber>& sub) const
   std::lock_guard<std::mutex> lock(mutex_);
   AudioStatus status;
   uint8_t flags = 0;
-  if (audio_state_ == HubState::idle || audio_state_ == HubState::streaming) flags |= audio_state_output;
-  if (sub && sub->role != SubscriberRole::watch && mic_state_ != MicState::unavailable) flags |= audio_state_mic;
-  if (sub && (mic_state_ == MicState::demanded || mic_state_ == MicState::live) && sub->id == input_owner_id_) {
+  if ((audio_state_ == HubState::idle || audio_state_ == HubState::streaming) && audio_caps_.output) {
+    flags |= audio_state_output;
+  }
+  if (sub && sub->role != SubscriberRole::watch && mic_state_ != MicState::unavailable &&
+      audio_caps_.microphone) {
+    flags |= audio_state_mic;
+  }
+  if (sub && (mic_state_ == MicState::demanded || mic_state_ == MicState::live) &&
+      sub->id == input_owner_id_ && audio_caps_.microphone) {
     flags |= audio_state_mic_demand;
   }
   if (audio_backend_ && audio_caps_.loopback_mix) flags |= audio_state_loopback_mix;
@@ -1004,8 +1034,8 @@ MicState StreamHub::micState() const {
 AudioCapabilities StreamHub::audioCapabilities() const {
   std::lock_guard<std::mutex> lock(mutex_);
   AudioCapabilities caps = audio_caps_;
-  caps.output = audio_state_ == HubState::idle || audio_state_ == HubState::streaming;
-  caps.microphone = mic_state_ != MicState::unavailable;
+  caps.output = (audio_state_ == HubState::idle || audio_state_ == HubState::streaming) && audio_caps_.output;
+  caps.microphone = mic_state_ != MicState::unavailable && audio_caps_.microphone;
   caps.mic_demand = caps.microphone && audio_caps_.mic_demand;
   caps.loopback_mix = audio_backend_ != nullptr && audio_caps_.loopback_mix;
   return caps;

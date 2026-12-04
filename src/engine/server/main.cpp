@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
       result = 1; break;
     }
     s.expireGrants();
+    s.hub.refreshAudioCapabilities();
   }
   s.end();
   s.hub.stop();

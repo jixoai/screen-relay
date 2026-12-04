@@ -147,6 +147,8 @@ class StreamHub {
   bool startAudio(std::unique_ptr<AudioBackend> backend, std::string& error);
   /** Stops audio output and mic demand, releases the backend, and returns audio to stopped. */
   void stopAudio();
+  /** Re-reads the backend's capabilities on the service thread and bumps the revision when availability changed. */
+  void refreshAudioCapabilities();
   /** Records which subscriber owns input, 0 for none; an owner change moves live to demanded, flushes buffered mic audio, and resets the decoder. */
   void setInputOwner(uint64_t subscriber_id);
   /** Accepts one mic packet when sub owns input and the microphone is demanded or live, moving demanded to live. */
@@ -157,7 +159,7 @@ class StreamHub {
   AudioStatus audioStatus(const std::shared_ptr<Subscriber>& sub) const;
   HubState audioState() const;
   MicState micState() const;
-  /** Backend capabilities limited to what is running now: output only while audio is idle or streaming, microphone only while the mic is not unavailable. */
+  /** Backend capabilities limited to live availability: output only while audio is idle or streaming and the microphone only while the mic is usable, both as the backend reports them. */
   AudioCapabilities audioCapabilities() const;
   AudioPolicy audioPolicy() const;
   /** The last audio failure reason, empty while audio has not failed. */
