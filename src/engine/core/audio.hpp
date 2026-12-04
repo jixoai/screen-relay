@@ -11,16 +11,16 @@ namespace relay {
 /** Audio encoding a subscriber negotiated in its stream URL; none for legacy subscribers. */
 enum class AudioFormat : uint8_t { none, opus, pcm };
 
-constexpr uint32_t audio_sample_rate = 48000;
-constexpr size_t audio_channels = 2;
-constexpr size_t audio_frame_samples = 960;
+constexpr size_t audio_frame_samples = audio_sample_rate / 50;
 constexpr unsigned audio_silence_frames = 5;
 constexpr uint64_t audio_reanchor_us = 40000;
 constexpr uint64_t audio_max_age_us = 250000;
 constexpr int audio_opus_bitrate = 128000;
-constexpr size_t mic_target_samples = 1920;
-constexpr size_t mic_cap_samples = 5760;
 constexpr size_t mic_max_decoded_samples = 5760;
+
+inline bool audioStale(uint64_t capture_us, uint64_t now_us) {
+  return now_us > capture_us && now_us - capture_us > audio_max_age_us;
+}
 
 constexpr uint8_t audio_state_output = 1;
 constexpr uint8_t audio_state_mic = 2;
@@ -30,6 +30,12 @@ constexpr uint8_t audio_state_bg_continue = 16;
 constexpr uint8_t audio_state_aec = 32;
 constexpr uint8_t audio_state_ns = 64;
 constexpr uint8_t audio_state_agc = 128;
+
+/** Type 10 audio state for one subscriber: audio_state_* flags and the hub-wide revision. */
+struct AudioStatus {
+  uint8_t flags = 0;
+  uint16_t revision = 0;
+};
 
 /** Host audio defaults that type 10 and /capabilities report to every audio client. */
 struct AudioPolicy {
@@ -53,8 +59,8 @@ struct AudioDemand {
 };
 
 /**
- * Re-chunks desktop PCM into 20 ms stereo frames, gates silence, and encodes Opus once; it also decodes mono mic packets into a bounded ring.
- * feed and resetOutput run on one thread at a time, and the mic methods run on one thread at a time.
+ * Re-chunks desktop PCM into 20 ms stereo frames, gates silence, encodes Opus, and decodes mono mic packets.
+ * Serialize output methods and mic methods separately.
  */
 class AudioPipeline {
  public:
@@ -70,14 +76,10 @@ class AudioPipeline {
                                                       AudioDemand demand);
   /** Drops buffered output samples, the silence run, and the timestamp anchor. */
   void resetOutput();
-  /** Decodes one mic packet, Opus or PCM16 little-endian mono, into the mic ring; false when the packet is malformed. */
-  bool pushMic(AudioFormat format, const uint8_t* data, size_t size);
-  /** Moves every buffered mic sample into out, replacing its contents, and returns how many there were. */
-  size_t drainMic(std::vector<int16_t>& out);
-  /** Clears the mic ring and resets the Opus decoder. */
+  /** Replaces out with decoded mono samples; returns false with an empty out if the packet cannot be decoded. */
+  bool decodeMic(AudioFormat format, const uint8_t* data, size_t size, std::vector<int16_t>& out);
+  /** Resets the Opus decoder. */
   void resetMic();
-  /** Mono samples waiting in the mic ring. */
-  size_t micBuffered() const;
 
  private:
   struct Impl;

@@ -1,6 +1,6 @@
 #include "core/audio.hpp"
 
-#include <deque>
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -10,7 +10,7 @@
 
 namespace relay {
 
-/** libopus state, output re-chunking, and the bounded mic ring behind AudioPipeline. */
+/** libopus state and output re-chunking behind AudioPipeline. */
 struct AudioPipeline::Impl {
   Impl() {
 #ifdef RELAY_AUDIO
@@ -44,7 +44,6 @@ struct AudioPipeline::Impl {
   int64_t anchor_sample = 0;
   uint64_t fed_samples = 0;
   uint64_t framed_samples = 0;
-  std::deque<int16_t> ring;
 };
 
 AudioPipeline::AudioPipeline() : impl_(std::make_unique<Impl>()) {}
@@ -85,13 +84,7 @@ std::vector<std::shared_ptr<const AudioFrame>> AudioPipeline::feed(const int16_t
   size_t consumed = 0;
   while (impl.pending.size() - consumed >= frame_samples) {
     const int16_t* samples = impl.pending.data() + consumed;
-    bool silent = true;
-    for (size_t i = 0; i < frame_samples; ++i) {
-      if (samples[i] != 0) {
-        silent = false;
-        break;
-      }
-    }
+    const bool silent = std::all_of(samples, samples + frame_samples, [](int16_t sample) { return sample == 0; });
     if (silent) {
       ++impl.silent_run;
     } else {
@@ -142,26 +135,21 @@ void AudioPipeline::resetOutput() {
 #endif
 }
 
-bool AudioPipeline::pushMic(AudioFormat format, const uint8_t* data, size_t size) {
+bool AudioPipeline::decodeMic(AudioFormat format, const uint8_t* data, size_t size, std::vector<int16_t>& out) {
+  out.clear();
   if (size == 0) return false;
-
-  Impl& impl = *impl_;
-  const auto trim = [&impl] {
-    if (impl.ring.size() > mic_cap_samples) {
-      const size_t drop = impl.ring.size() - mic_target_samples;
-      impl.ring.erase(impl.ring.begin(), impl.ring.begin() + std::ptrdiff_t(drop));
-    }
-  };
 
   switch (format) {
     case AudioFormat::opus: {
 #ifdef RELAY_AUDIO
-      if (!impl.decoder) return false;
-      std::vector<int16_t> decoded(mic_max_decoded_samples);
-      const int samples = opus_decode(impl.decoder, data, int(size), decoded.data(), int(decoded.size()), 0);
-      if (samples < 0) return false;
-      impl.ring.insert(impl.ring.end(), decoded.begin(), decoded.begin() + samples);
-      trim();
+      if (!impl_->decoder) return false;
+      out.resize(mic_max_decoded_samples);
+      const int samples = opus_decode(impl_->decoder, data, int(size), out.data(), int(out.size()), 0);
+      if (samples < 0) {
+        out.clear();
+        return false;
+      }
+      out.resize(size_t(samples));
       return true;
 #else
       return false;
@@ -169,10 +157,10 @@ bool AudioPipeline::pushMic(AudioFormat format, const uint8_t* data, size_t size
     }
     case AudioFormat::pcm: {
       if (size % 2 != 0) return false;
+      out.resize(size / 2);
       for (size_t i = 0; i < size; i += 2) {
-        impl.ring.push_back(int16_t(uint16_t(data[i]) | (uint16_t(data[i + 1]) << 8)));
+        out[i / 2] = int16_t(uint16_t(data[i]) | (uint16_t(data[i + 1]) << 8));
       }
-      trim();
       return true;
     }
     case AudioFormat::none:
@@ -181,21 +169,10 @@ bool AudioPipeline::pushMic(AudioFormat format, const uint8_t* data, size_t size
   return false;
 }
 
-size_t AudioPipeline::drainMic(std::vector<int16_t>& out) {
-  Impl& impl = *impl_;
-  out.assign(impl.ring.begin(), impl.ring.end());
-  impl.ring.clear();
-  return out.size();
-}
-
 void AudioPipeline::resetMic() {
-  Impl& impl = *impl_;
-  impl.ring.clear();
 #ifdef RELAY_AUDIO
-  if (impl.decoder) opus_decoder_ctl(impl.decoder, OPUS_RESET_STATE);
+  if (impl_->decoder) opus_decoder_ctl(impl_->decoder, OPUS_RESET_STATE);
 #endif
 }
-
-size_t AudioPipeline::micBuffered() const { return impl_->ring.size(); }
 
 }  // namespace relay

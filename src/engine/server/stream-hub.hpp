@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace relay {
@@ -29,9 +30,6 @@ const char* hubStateName(HubState state);
 /** Returns a stable lowercase name for a ViewerState value. */
 const char* viewerStateName(ViewerState state);
 
-/** Returns a stable lowercase name for a MicState value. */
-const char* micStateName(MicState state);
-
 /** Role of a subscriber attached to StreamHub. */
 enum class SubscriberRole : uint8_t { controller, watch, rtc };
 
@@ -45,12 +43,6 @@ struct ViewerPacket {
 struct AudioPacket {
   uint32_t sequence = 0;
   std::shared_ptr<const AudioFrame> frame;
-};
-
-/** Type 10 audio state for one subscriber: audio_state_* flags and the hub-wide revision. */
-struct AudioStatus {
-  uint8_t flags = 0;
-  uint16_t revision = 0;
 };
 
 /** Tracks a subscriber asks for when it attaches. */
@@ -194,13 +186,17 @@ class StreamHub {
   void onAudioError(const std::string& message);
   void onMicDemand(bool demanded);
   void bumpAudioRevisionLocked();
+  AudioCapabilities liveCapabilitiesLocked() const;
+  void failAudioLocked(std::string_view message);
+  void clearAudioPendingLocked();
+  void startMicWatch();
   /** Moves audio between idle and streaming to match the subscribers that want audio while the backend reports output, starting or stopping backend output outside the lock. */
   void reconcileAudioOutput();
   /** Runs resumeVideo with the given timestamp, so a new subscriber waits for its first IDR from the moment it attached. */
   void resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now);
   bool onFrame(std::shared_ptr<const EncodedFrame> frame);
   void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
-  uint32_t nextGenerationLocked();
+  void resetVideoLocked(Subscriber& sub);
   uint64_t driverIdLocked(uint64_t now_us) const;
   void dropUnsentLocked(Subscriber& sub);
   void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,

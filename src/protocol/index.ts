@@ -19,6 +19,7 @@ export const CLOSE_TAKEN = 4001;
 export const CLOSE_BUSY = 4003;
 export const MESSAGE_TYPES = { frame: 1, ack: 2, input: 3, controlReady: 4, inputResponse: 5, cursor: 6, clipboard: 7, audio: 8, mic: 9, audioState: 10, trackMask: 11 } as const;
 export const INPUT_TYPES = { keyDown: 1, keyUp: 2, pointerMove: 3, buttonDown: 4, buttonUp: 5, wheel: 6, releaseAll: 7, text: 8 } as const;
+export const AUDIO_SAMPLE_RATE = 48000;
 export const AUDIO_FLAG_PCM = 1;
 export const AUDIO_STATE_OUTPUT = 1;
 export const AUDIO_STATE_MIC = 2;
@@ -31,8 +32,9 @@ export const AUDIO_STATE_AGC = 128;
 export const TRACK_VIDEO = 1;
 export const TRACK_AUDIO = 2;
 export const TRACK_RELEASE_INPUT = 4;
-/** Largest type 9 payload: 40 ms of mono 48 kHz PCM16. */
 export const MAX_MIC_BYTES = 3840;
+const MAX_TYPE = MESSAGE_TYPES.trackMask;
+const MAX_PAYLOAD = MAX_BYTES_IN_FLIGHT + 12;
 
 export type InputEvent = (
   | { type: 'keyDown' | 'keyUp'; key: number }
@@ -110,12 +112,16 @@ export function batches(groups: InputEvent[][], limit = MAX_INPUT_BATCH): InputE
   return result;
 }
 
+function maxFlags(type: number): number {
+  return type === MESSAGE_TYPES.frame || type === MESSAGE_TYPES.audio || type === MESSAGE_TYPES.mic ? 1 : 0;
+}
+
 export function header(type: number, generation: number, sequence: number, size: number, flags = 0): Uint8Array {
-  integer(type, 1, 11, 'message type');
+  integer(type, 1, MAX_TYPE, 'message type');
   integer(generation, 1, 0xffffffff, 'generation');
   integer(sequence, 0, 0xffffffff, 'sequence');
-  integer(size, 0, 8388620, 'payload length');
-  integer(flags, 0, type === MESSAGE_TYPES.frame || type === MESSAGE_TYPES.audio || type === MESSAGE_TYPES.mic ? 1 : 0, 'flags');
+  integer(size, 0, MAX_PAYLOAD, 'payload length');
+  integer(flags, 0, maxFlags(type), 'flags');
   const bytes = new Uint8Array(HEADER_SIZE + size);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC);
@@ -153,7 +159,9 @@ export function encodeAudioMic(data: Uint8Array, generation: number, sequence: n
 }
 
 /** Builds a type 11 track mask telling the engine which tracks a client wants and whether it releases input. */
-export function encodeTrackMask(mask: { video: boolean; audio: boolean; releaseInput?: boolean }, generation: number): Uint8Array {
+export type TrackMask = { video: boolean; audio: boolean; releaseInput?: boolean };
+
+export function encodeTrackMask(mask: TrackMask, generation: number): Uint8Array {
   if (!mask || typeof mask !== 'object' || typeof mask.video !== 'boolean' || typeof mask.audio !== 'boolean' ||
       (mask.releaseInput !== undefined && typeof mask.releaseInput !== 'boolean')) throw new RelayError('invalid_input', 'Invalid track mask');
   const bytes = header(MESSAGE_TYPES.trackMask, generation, 0, 1);
@@ -165,11 +173,11 @@ export interface Header { type: number; flags: number; generation: number; seque
 
 export function parseHeader(bytes: Uint8Array | ArrayBuffer): Header {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  if (data.byteLength < HEADER_SIZE || data.byteLength > HEADER_SIZE + 12 + MAX_BYTES_IN_FLIGHT) throw new RelayError('protocol_error', 'Invalid message length');
+  if (data.byteLength < HEADER_SIZE || data.byteLength > HEADER_SIZE + MAX_PAYLOAD) throw new RelayError('protocol_error', 'Invalid message length');
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const type = view.getUint8(5), flags = view.getUint16(6), generation = view.getUint32(8);
-  if (view.getUint32(0) !== MAGIC || view.getUint8(4) !== VERSION || type < 1 || type > 11 ||
-      flags > (type === MESSAGE_TYPES.frame || type === MESSAGE_TYPES.audio || type === MESSAGE_TYPES.mic ? 1 : 0) ||
+  if (view.getUint32(0) !== MAGIC || view.getUint8(4) !== VERSION || type < 1 || type > MAX_TYPE ||
+      flags > maxFlags(type) ||
       !generation || view.getUint32(16) !== data.byteLength - HEADER_SIZE) {
     throw new RelayError('protocol_error', 'Invalid message envelope');
   }

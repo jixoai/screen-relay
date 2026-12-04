@@ -424,10 +424,10 @@ bool parseConfig(int argc, char** argv, Config& config) {
       throw std::runtime_error("Bitrate must be an integer from 250000 to 100000000 bits per second");
     return value;
   };
-  const auto onOff = [](const std::string& option, const std::string& value, bool& target) {
-    if (value == "on") target = true;
-    else if (value == "off") target = false;
-    else throw std::runtime_error(option + " must be on or off");
+  const auto choice = [](const std::string& option, const std::string& value, const char* enabled, const char* disabled) {
+    if (value == enabled) return true;
+    if (value == disabled) return false;
+    throw std::runtime_error(option + " must be " + enabled + " or " + disabled);
   };
   for (int i = 1; i < argc; ++i) {
     const std::string option = argv[i];
@@ -468,21 +468,12 @@ bool parseConfig(int argc, char** argv, Config& config) {
     if (option == "--bind") config.bind = value;
     else if (option == "--backend") config.backend = value;
     else if (option == "--output") config.output = value;
-    else if (option == "--audio-output") {
-      if (value == "auto") config.audio_output = true;
-      else if (value == "off") config.audio_output = false;
-      else throw std::runtime_error("--audio-output must be auto or off");
-    } else if (option == "--mic") {
-      if (value == "on-demand") config.mic = true;
-      else if (value == "off") config.mic = false;
-      else throw std::runtime_error("--mic must be on-demand or off");
-    } else if (option == "--audio-background") {
-      if (value == "continue") config.audio_policy.background_continue = true;
-      else if (value == "pause") config.audio_policy.background_continue = false;
-      else throw std::runtime_error("--audio-background must be continue or pause");
-    } else if (option == "--echo-cancellation") onOff(option, value, config.audio_policy.echo_cancellation);
-    else if (option == "--noise-suppression") onOff(option, value, config.audio_policy.noise_suppression);
-    else if (option == "--auto-gain-control") onOff(option, value, config.audio_policy.auto_gain_control);
+    else if (option == "--audio-output") config.audio_output = choice(option, value, "auto", "off");
+    else if (option == "--mic") config.mic = choice(option, value, "on-demand", "off");
+    else if (option == "--audio-background") config.audio_policy.background_continue = choice(option, value, "continue", "pause");
+    else if (option == "--echo-cancellation") config.audio_policy.echo_cancellation = choice(option, value, "on", "off");
+    else if (option == "--noise-suppression") config.audio_policy.noise_suppression = choice(option, value, "on", "off");
+    else if (option == "--auto-gain-control") config.audio_policy.auto_gain_control = choice(option, value, "on", "off");
     else if (option == "--encoder") {
       if (!encoderName(value)) throw std::runtime_error("Encoder must be auto, x264, or an alphanumeric/underscore name");
       config.encoder = value;

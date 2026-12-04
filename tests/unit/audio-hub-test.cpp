@@ -1,7 +1,5 @@
 #include "core/audio.hpp"
-#include "core/capture.hpp"
-#include "core/wait.hpp"
-#include "server/stream-hub.hpp"
+#include "hub-fixtures.hpp"
 
 #ifdef RELAY_AUDIO
 #include <opus.h>
@@ -22,6 +20,11 @@
 #include <vector>
 
 namespace {
+using hub_test::FakeSource;
+using hub_test::FakeSourceState;
+using hub_test::nowUs;
+using hub_test::waitPacket;
+
 constexpr double two_pi = 6.283185307179586;
 
 void require(bool condition, const char* message) {
@@ -58,42 +61,6 @@ std::vector<std::shared_ptr<const relay::AudioFrame>> feed(relay::AudioPipeline&
                                                            relay::AudioDemand demand) {
   return pipeline.feed(pcm.data(), pcm.size() / 2, capture_us, demand);
 }
-
-struct FakeSourceState {
-  relay::Wake wake;
-  std::atomic<unsigned> captures{0};
-  std::atomic<uint8_t> shade{64};
-  void damage() { wake.signal(); }
-};
-
-class FakeSource final : public relay::CaptureSource {
- public:
-  explicit FakeSource(std::shared_ptr<FakeSourceState> state) : state_(std::move(state)), pixels_(640 * 360 * 4) {}
-  relay::WaitHandle fd() const override { return state_->wake.handle(); }
-  std::pair<int, int> dimensions() const override { return {640, 360}; }
-  bool drainDamage() override { return state_->wake.consume(); }
-  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
-  bool cursorSupported() const override { return true; }
-  std::optional<relay::CursorImage> cursor(bool force) override {
-    if (!force) return std::nullopt;
-    return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
-  }
-  relay::FrameView capture() override {
-    ++state_->captures;
-    const uint8_t value = state_->shade.load();
-    for (size_t i = 0; i < pixels_.size(); i += 4) {
-      pixels_[i] = value;
-      pixels_[i + 1] = uint8_t(value + 30);
-      pixels_[i + 2] = uint8_t(255 - value);
-      pixels_[i + 3] = 255;
-    }
-    return {pixels_.data(), 640 * 4, 640, 360, relay::PixelFormat::BGRA};
-  }
-
- private:
-  std::shared_ptr<FakeSourceState> state_;
-  std::vector<uint8_t> pixels_;
-};
 
 struct FakeAudioState {
   relay::AudioCapabilities caps;
@@ -138,28 +105,6 @@ class FakeAudioBackend final : public relay::AudioBackend {
   std::shared_ptr<FakeAudioState> state_;
 };
 
-uint64_t nowUs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-bool waitVideo(relay::StreamHub& hub, const std::shared_ptr<relay::StreamHub::Subscriber>& sub,
-               relay::ViewerPacket& out, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    std::optional<relay::ViewerPacket> packet;
-    std::optional<relay::CursorImage> cursor;
-    bool failed = false, more = false;
-    if (hub.popOutbound(sub, packet, cursor, failed, more) && packet) {
-      out = std::move(*packet);
-      return true;
-    }
-    require(!failed, "video subscriber failed while waiting for a packet");
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  return false;
-}
-
 struct TestHub {
   std::shared_ptr<FakeSourceState> source = std::make_shared<FakeSourceState>();
   std::shared_ptr<std::atomic<unsigned>> wakes = std::make_shared<std::atomic<unsigned>>(0);
@@ -189,19 +134,6 @@ void pipelineTests() {
     emitted = feed(pipeline, tone(700), 1006250, {true, false});
     require(emitted.size() == 1, "300 plus 700 frames must yield one 20 ms frame");
     require(emitted.front()->capture_us == 1000000, "re-chunked frame must keep the first sample stamp");
-  }
-
-  {
-    AudioPipeline pipeline;
-    std::vector<std::shared_ptr<const AudioFrame>> frames;
-    for (int i = 0; i < 10; ++i) {
-      auto emitted = feed(pipeline, tone(480), 2000000 + uint64_t(i) * 10000, {true, false});
-      frames.insert(frames.end(), emitted.begin(), emitted.end());
-    }
-    require(frames.size() == 5, "ten 10 ms chunks must yield five 20 ms frames");
-    for (size_t i = 1; i < frames.size(); ++i) {
-      require(frames[i]->capture_us - frames[i - 1]->capture_us == 20000, "frame stamps must step by 20000 us");
-    }
   }
 
   {
@@ -268,9 +200,10 @@ void pipelineTests() {
 
   {
     AudioPipeline pipeline;
+    std::vector<int16_t> decoded;
 #ifdef RELAY_AUDIO
     int error = OPUS_OK;
-    OpusEncoder* encoder = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &error);
+    OpusEncoder* encoder = opus_encoder_create(audio_sample_rate, 1, OPUS_APPLICATION_VOIP, &error);
     require(error == OPUS_OK && encoder != nullptr, "could not create the test Opus encoder");
     const auto mono = mono_tone(960);
     std::vector<uint8_t> packet(4000);
@@ -278,33 +211,23 @@ void pipelineTests() {
     opus_encoder_destroy(encoder);
     require(bytes > 0, "could not encode the test mic packet");
     packet.resize(size_t(bytes));
-    require(pipeline.pushMic(AudioFormat::opus, packet.data(), packet.size()), "Opus mic packet was rejected");
-    require(pipeline.micBuffered() == 960, "Opus mic packet must decode to 960 mono samples");
+    require(pipeline.decodeMic(AudioFormat::opus, packet.data(), packet.size(), decoded), "Opus mic packet was rejected");
+    require(decoded.size() == 960, "Opus mic packet must decode to 960 mono samples");
     pipeline.resetMic();
-    require(pipeline.micBuffered() == 0, "resetMic must empty the mic ring");
+    std::vector<int16_t> replayed;
+    require(pipeline.decodeMic(AudioFormat::opus, packet.data(), packet.size(), replayed) && replayed == decoded,
+            "resetMic must restore the Opus decoder state");
 #endif
 
-    std::vector<uint8_t> pcm(8000);
-    for (size_t i = 0; i < 4000; ++i) {
-      const uint16_t value = uint16_t(int16_t(100));
-      pcm[i * 2] = uint8_t(value & 0xff);
-      pcm[i * 2 + 1] = uint8_t(value >> 8);
-    }
-    require(pipeline.pushMic(AudioFormat::pcm, pcm.data(), pcm.size()), "4000-sample PCM packet was rejected");
-    require(pipeline.micBuffered() == 4000, "first 4000-sample push must buffer exactly 4000 samples");
-    require(pipeline.pushMic(AudioFormat::pcm, pcm.data(), pcm.size()), "second 4000-sample PCM packet was rejected");
-    require(pipeline.micBuffered() == mic_target_samples, "mic ring must trim to the 40 ms target");
-
-    std::vector<int16_t> drained;
-    require(pipeline.drainMic(drained) == mic_target_samples, "drainMic must return the trimmed ring size");
-    require(drained.size() == mic_target_samples && pipeline.micBuffered() == 0, "drainMic must empty the ring");
-
-    require(!pipeline.pushMic(AudioFormat::pcm, pcm.data(), 3), "odd PCM size must be rejected");
-    require(!pipeline.pushMic(AudioFormat::pcm, pcm.data(), 0), "empty packet must be rejected");
-    require(!pipeline.pushMic(AudioFormat::none, pcm.data(), pcm.size()), "none format must be rejected");
-    require(pipeline.pushMic(AudioFormat::pcm, pcm.data(), 200), "valid PCM must still be accepted");
-    pipeline.resetMic();
-    require(pipeline.micBuffered() == 0, "resetMic must empty the mic ring");
+    const std::vector<uint8_t> pcm{0x00, 0x00, 0x34, 0x12, 0x00, 0x80, 0xff, 0xff};
+    require(pipeline.decodeMic(AudioFormat::pcm, pcm.data(), pcm.size(), decoded), "valid PCM packet was rejected");
+    require(decoded == std::vector<int16_t>{0, 0x1234, -32768, -1}, "PCM must decode as signed little-endian samples");
+    require(pipeline.decodeMic(AudioFormat::pcm, pcm.data() + 2, 2, decoded) && decoded == std::vector<int16_t>{0x1234},
+            "each PCM decode must replace the previous packet's samples");
+    require(!pipeline.decodeMic(AudioFormat::pcm, pcm.data(), 3, decoded) && decoded.empty(),
+            "odd PCM size must be rejected without stale samples");
+    require(!pipeline.decodeMic(AudioFormat::pcm, pcm.data(), 0, decoded), "empty packet must be rejected");
+    require(!pipeline.decodeMic(AudioFormat::none, pcm.data(), pcm.size(), decoded), "none format must be rejected");
   }
 }
 
@@ -396,7 +319,7 @@ void hubTests() {
     auto controller = h.hub->attach(SubscriberRole::controller, 5, false, {}, StreamHub::Tracks{true, AudioFormat::pcm});
     require(controller != nullptr, "video+audio controller attach failed");
     ViewerPacket idr;
-    require(waitVideo(*h.hub, controller, idr), "controller did not receive its IDR");
+    require(waitPacket(*h.hub, controller, idr), "controller did not receive its IDR");
     require(h.hub->markSent(controller, idr.sequence, nowUs()), "markSent IDR failed");
     require(h.hub->acknowledge(controller, 5, idr.sequence, nowUs(), 0), "ack IDR failed");
     const size_t flow_frames = controller->flow.frames.size();
@@ -465,7 +388,7 @@ void hubTests() {
     require(h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error), "failure startAudio failed");
     auto controller = h.hub->attach(SubscriberRole::controller, 9, false);
     ViewerPacket idr;
-    require(waitVideo(*h.hub, controller, idr), "controller did not receive its IDR");
+    require(waitPacket(*h.hub, controller, idr), "controller did not receive its IDR");
     require(h.hub->markSent(controller, idr.sequence, nowUs()), "markSent IDR failed");
     require(h.hub->acknowledge(controller, 9, idr.sequence, nowUs(), 0), "ack IDR failed");
     auto audio_sub = h.hub->attach(SubscriberRole::watch, 10, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
@@ -482,7 +405,7 @@ void hubTests() {
     h.source->shade = 90;
     h.source->damage();
     ViewerPacket next;
-    require(waitVideo(*h.hub, controller, next), "video stalled after an audio failure");
+    require(waitPacket(*h.hub, controller, next), "video stalled after an audio failure");
     require(h.hub->state() == HubState::streaming, "video must keep streaming after an audio failure");
     require(h.hub->error().empty(), "an audio failure must not surface as a video error");
   }
@@ -498,7 +421,7 @@ void hubTests() {
             "startAudio must succeed even when output later fails");
     auto controller = h.hub->attach(SubscriberRole::controller, 11, false);
     ViewerPacket idr;
-    require(waitVideo(*h.hub, controller, idr), "controller did not receive its IDR");
+    require(waitPacket(*h.hub, controller, idr), "controller did not receive its IDR");
     require(h.hub->audioState() == HubState::idle, "audio must idle before any audio subscriber");
     auto audio_sub = h.hub->attach(SubscriberRole::watch, 12, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
     require(audio_sub != nullptr, "audio subscriber attach failed");

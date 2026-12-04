@@ -36,7 +36,11 @@ CODEC_PKGS += libavcodec libavutil
 CODEC_CPPFLAGS += -DRELAY_HWENC
 endif
 RELAY_AUDIO ?= 1
-ifneq ($(RELAY_AUDIO),0)
+AUDIO_ENABLED := 1
+ifeq ($(RELAY_AUDIO),0)
+AUDIO_ENABLED := 0
+endif
+ifeq ($(AUDIO_ENABLED),1)
 CODEC_PKGS += opus
 CODEC_CPPFLAGS += -DRELAY_AUDIO
 endif
@@ -101,7 +105,7 @@ install: relay-engine
 	install -m 0644 dist/viewer/index.html dist/viewer/viewer.js "$(DESTDIR)$(PREFIX)/lib/relay/viewer/"
 	ln -sfn ../lib/relay/relay-engine "$(DESTDIR)$(PREFIX)/bin/relay-engine"
 
-BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(if $(filter 0,$(RELAY_AUDIO)),0,1)
+BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(AUDIO_ENABLED)
 
 build/options: FORCE
 	mkdir -p build
@@ -154,16 +158,16 @@ build/encoder-state-test: tests/unit/encoder-state-test.cpp $(CORE_SRCS) $(ENCOD
 test-encoder-state: build/encoder-state-test
 	./build/encoder-state-test
 
-build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
+build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
 
 test-stream-hub: build/stream-hub-test
 	./build/stream-hub-test
 
-build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
+build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
 
 test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test

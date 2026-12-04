@@ -28,13 +28,11 @@ struct HttpResponse {
   std::vector<uint8_t>* image;
   std::string* upload;
   size_t offset;
-  Socket socket;
+  Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
-  bool image_headers, clipboard, input_reply, input_headers, closing, rtc_offer;
+  bool image_headers, input_reply, input_headers, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;
-  AudioFormat audio;
-  bool video;
 };
 
 struct Server {
@@ -61,8 +59,7 @@ struct Server {
     lws* viewer = nullptr;
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint16_t width = 0, height = 0;
-    uint16_t audio_revision = 0;
-    uint8_t audio_flags = 0;
+    AudioStatus audio_status{};
   };
 
   Config config;
@@ -102,8 +99,7 @@ struct Server {
     bool can_input = false;
     InputLease lease = InputLease::idle;
     bool can_receive_clipboard = false;
-    uint16_t audio_revision = 0;
-    uint8_t audio_flags = 0;
+    AudioStatus audio_status{};
   };
   struct PendingRtcOffer {
     RtcOfferStage stage = RtcOfferStage::none;
@@ -130,10 +126,11 @@ struct Server {
   void abortPendingRtc(bool evictClient, uint16_t code = LWS_CLOSE_STATUS_POLICY_VIOLATION,
                        const char* reason = "grant ended");
   void closeActiveRtc(size_t index);
+  ActiveRtcSession* pickRtcInputOwner();
   void assignRtcInput();
 #endif
-  int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices, AudioFormat audio, bool video);
-  /** The single input and mic gate: whether sub currently owns the desktop input. */
+  int startStream(lws* wsi, const Target& target, const ConnectionPlan& plan);
+  /** Whether sub currently owns the desktop input. */
   bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
   /** The id of the subscriber that owns input right now, 0 when none does. */
   uint64_t inputOwnerId() const;
@@ -141,6 +138,7 @@ struct Server {
   void syncInputOwner();
   /** Applies a type 11 track mask to the socket's subscriber and its input state. */
   bool trackMessage(ViewerSlot& slot, uint8_t byte);
+  void applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, const TrackMask& mask);
   void updateSlotFlow(ViewerSlot& slot);
   int writeSlot(ViewerSlot& slot);
   void release();

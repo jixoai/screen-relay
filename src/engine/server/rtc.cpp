@@ -1,4 +1,5 @@
 #include "rtc.hpp"
+#include "wire.hpp"
 #ifdef RELAY_RTC
 #include <rtc/rtc.hpp>
 #endif
@@ -12,7 +13,6 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -106,11 +106,15 @@ rtc::binary eventMessage(EventType type, uint32_t generation, uint32_t sequence 
   return message;
 }
 
+bool validEventHeader(const rtc::binary& message, EventType type, size_t payload) {
+  return message.size() == event_header_size + payload && readBigEndian(message.data(), 4) == event_magic &&
+         message[4] == std::byte{1} && message[5] == std::byte(type) && readBigEndian(message.data() + 6, 2) == 0 &&
+         readBigEndian(message.data() + 16, 4) == payload;
+}
+
 std::optional<RtcAck> parseAck(const rtc::binary& message) {
   if ((message.size() != event_header_size && message.size() != event_header_size + 4) ||
-      readBigEndian(message.data(), 4) != event_magic || message[4] != std::byte{1} ||
-      message[5] != std::byte(EventType::ack) || readBigEndian(message.data() + 6, 2) != 0 ||
-      readBigEndian(message.data() + 16, 4) != message.size() - event_header_size) return std::nullopt;
+      !validEventHeader(message, EventType::ack, message.size() - event_header_size)) return std::nullopt;
   RtcAck ack{readBigEndian(message.data() + 8, 4), readBigEndian(message.data() + 12, 4),
              message.size() == event_header_size + 4 ? readBigEndian(message.data() + event_header_size, 4) : 0};
   if (!ack.generation || !ack.sequence) return std::nullopt;
@@ -118,13 +122,13 @@ std::optional<RtcAck> parseAck(const rtc::binary& message) {
 }
 
 std::optional<RtcSession::RtcTrackMask> parseTrackMask(const rtc::binary& message) {
-  if (message.size() != event_header_size + 1 || readBigEndian(message.data(), 4) != event_magic ||
-      message[4] != std::byte{1} || message[5] != std::byte(EventType::track_mask) ||
-      readBigEndian(message.data() + 6, 2) != 0 || readBigEndian(message.data() + 12, 4) != 0 ||
-      readBigEndian(message.data() + 16, 4) != 1) return std::nullopt;
+  if (!validEventHeader(message, EventType::track_mask, 1) || readBigEndian(message.data() + 12, 4) != 0) {
+    return std::nullopt;
+  }
   const uint32_t generation = readBigEndian(message.data() + 8, 4);
   const uint8_t mask = std::to_integer<uint8_t>(message[event_header_size]);
-  if (!generation || mask > 7) return std::nullopt;
+  const uint8_t known = track_video | track_audio | track_release_input;
+  if (!generation || (mask & ~known)) return std::nullopt;
   return RtcSession::RtcTrackMask{generation, mask};
 }
 
@@ -212,7 +216,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
   std::deque<std::array<uint8_t, 16>> input;
   std::deque<RtcAck> ack_queue;
   std::deque<std::shared_ptr<const AudioFrame>> pending_audio;
-  std::optional<std::tuple<uint32_t, uint8_t, uint16_t>> pending_audio_state;
+  std::optional<std::pair<uint32_t, AudioStatus>> pending_audio_state;
   std::deque<RtcTrackMask> track_masks;
   std::deque<std::vector<uint8_t>> mic_queue;
   bool audio_negotiated = false;
@@ -254,6 +258,12 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     }
   }
 
+  void clearPendingLocked() {
+    pending_frames.clear();
+    pending_audio.clear();
+    pending_audio_state.reset();
+  }
+
   void fail(const std::string& reason) {
 #ifdef RELAY_RTC
     std::shared_ptr<rtc::DataChannel> dc, events;
@@ -265,9 +275,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       answer.reject(reason);
       state = RtcState::closed;
       disconnected_at.reset();
-      pending_frames.clear();
-      pending_audio.clear();
-      pending_audio_state.reset();
+      clearPendingLocked();
 #ifdef RELAY_RTC
       dc = std::move(channel);
       events = std::move(events_channel);
@@ -308,9 +316,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
         state = RtcState::closing;
         state = RtcState::closed;
         disconnected_at.reset();
-        pending_frames.clear();
-        pending_audio.clear();
-        pending_audio_state.reset();
+        clearPendingLocked();
         cv.notify_all();
         send_cv.notify_all();
       }
@@ -336,9 +342,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       awaiting_keyframe = true;
       gathering_complete = false;
       disconnected_at.reset();
-      pending_frames.clear();
-      pending_audio.clear();
-      pending_audio_state.reset();
+      clearPendingLocked();
     }
     auto self = shared_from_this();
 #ifdef RELAY_RTC
@@ -355,7 +359,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     while (true) {
       PendingFrame pending{};
       std::vector<std::shared_ptr<const AudioFrame>> audio;
-      std::optional<std::tuple<uint32_t, uint8_t, uint16_t>> audio_state;
+      std::optional<std::pair<uint32_t, AudioStatus>> audio_state;
       std::optional<std::pair<uint32_t, CursorImage>> cursor;
       std::optional<uint32_t> clipboard_gen;
       std::shared_ptr<rtc::Track> tr;
@@ -392,11 +396,10 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       }
       try {
         if (audio_tr && audio_rtp && audio_tr->isOpen()) {
-          const uint64_t now_us = uint64_t(
-              std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
+          const uint64_t now_us = steadyMicros();
           for (const auto& frame : audio) {
             if (!frame || frame->opus.empty()) continue;
-            if (now_us > frame->capture_us && now_us - frame->capture_us > audio_max_age_us) continue;
+            if (audioStale(frame->capture_us, now_us)) continue;
             if (audio_prev_capture_us) {
               audio_offset += frame->capture_us > *audio_prev_capture_us
                   ? uint32_t((frame->capture_us - *audio_prev_capture_us) * audio_sample_rate / 1000000)
@@ -419,9 +422,9 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       if (!events || !events->isOpen()) continue;
       try {
         if (audio_state) {
-          auto message = eventMessage(EventType::audio_state, std::get<0>(*audio_state), 0, 3);
-          message[event_header_size] = std::byte(std::get<1>(*audio_state));
-          writeBigEndian(message.data() + event_header_size + 1, std::get<2>(*audio_state), 2);
+          auto message = eventMessage(EventType::audio_state, audio_state->first, 0, 3);
+          message[event_header_size] = std::byte(audio_state->second.flags);
+          writeBigEndian(message.data() + event_header_size + 1, audio_state->second.revision, 2);
           events->send(std::move(message));
         }
         if (cursor) {
@@ -522,7 +525,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
         if (!media || media->type() != "audio") continue;
         for (const int pt : media->payloadTypes()) {
           const auto* map = media->rtpMap(pt);
-          if (!map || lowercase(map->format) != "opus" || map->clockRate != 48000) continue;
+          if (!map || lowercase(map->format) != "opus" || map->clockRate != int(audio_sample_rate)) continue;
           audio_mid = media->mid();
           audio_pt = pt;
           audio_offer = media->direction();
@@ -678,9 +681,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
             self->answer.reject("rtc_failed");
             self->state = RtcState::closed;
             self->disconnected_at.reset();
-            self->pending_frames.clear();
-            self->pending_audio.clear();
-            self->pending_audio_state.reset();
+            self->clearPendingLocked();
             self->cv.notify_all();
             self->send_cv.notify_all();
             should_wake = true;
@@ -837,7 +838,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
 #ifdef RELAY_RTC
     std::lock_guard<std::mutex> lock(mutex);
     if (state == RtcState::closed || state == RtcState::closing) return;
-    pending_audio_state = std::make_tuple(generation, flags, revision);
+    pending_audio_state.emplace(generation, AudioStatus{flags, revision});
     send_cv.notify_one();
 #else
     (void)generation;

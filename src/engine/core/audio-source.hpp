@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -7,13 +8,21 @@
 
 namespace relay {
 
+inline constexpr uint32_t audio_sample_rate = 48000;
+inline constexpr unsigned audio_channels = 2;
+
+inline uint64_t steadyMicros() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 /** What an audio backend supports on this host, reported once after it is created. */
 struct AudioCapabilities {
   bool output = false;
   bool microphone = false;
   bool mic_demand = false;
   bool loopback_mix = false;
-  uint32_t sample_rate = 48000;
+  uint32_t sample_rate = audio_sample_rate;
 };
 
 /** Receives any number of interleaved stereo 48 kHz PCM16 frames stamped with the steady_clock microseconds of the first frame. */
@@ -40,10 +49,10 @@ class AudioBackend {
   virtual AudioCapabilities capabilities() const = 0;
   virtual bool startOutput(AudioOutputCallback on_pcm, AudioErrorCallback on_error) = 0;
   virtual void stopOutput() = 0;
-  virtual bool startMicDemand(MicDemandCallback on_demand) = 0;
-  virtual void stopMicDemand() = 0;
-  virtual bool writeMicPcm(const int16_t* mono, size_t frames) = 0;
-  virtual void flushMic() = 0;
+  virtual bool startMicDemand(MicDemandCallback) { return false; }
+  virtual void stopMicDemand() {}
+  virtual bool writeMicPcm(const int16_t*, size_t) { return false; }
+  virtual void flushMic() {}
 };
 
 }  // namespace relay

@@ -1,5 +1,4 @@
-#include "server/stream-hub.hpp"
-#include "core/wait.hpp"
+#include "hub-fixtures.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +10,11 @@
 #include <vector>
 
 namespace {
+using hub_test::FakeSource;
+using hub_test::FakeSourceState;
+using hub_test::nowUs;
+using hub_test::waitPacket;
+
 using namespace std::chrono_literals;
 
 void require(bool condition, const char* message) {
@@ -20,59 +24,6 @@ void require(bool condition, const char* message) {
   }
 }
 
-struct FakeSourceState {
-  relay::Wake wake;
-  std::atomic<unsigned> captures{0};
-  std::atomic<uint8_t> shade{64};
-  void damage() { wake.signal(); }
-};
-
-class FakeSource final : public relay::CaptureSource {
- public:
-  explicit FakeSource(std::shared_ptr<FakeSourceState> s) : s_(std::move(s)), pixels_(640 * 360 * 4) {}
-  relay::WaitHandle fd() const override { return s_->wake.handle(); }
-  std::pair<int, int> dimensions() const override { return {640, 360}; }
-  bool drainDamage() override { return s_->wake.consume(); }
-  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
-  bool cursorSupported() const override { return true; }
-  std::optional<relay::CursorImage> cursor(bool force) override {
-    if (!force) return std::nullopt;
-    return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
-  }
-  relay::FrameView capture() override {
-    ++s_->captures;
-    const uint8_t v = s_->shade.load();
-    for (size_t i = 0; i < pixels_.size(); i += 4) {
-      pixels_[i] = v; pixels_[i + 1] = uint8_t(v + 30); pixels_[i + 2] = uint8_t(255 - v); pixels_[i + 3] = 255;
-    }
-    return {pixels_.data(), 640 * 4, 640, 360, relay::PixelFormat::BGRA};
-  }
- private:
-  std::shared_ptr<FakeSourceState> s_;
-  std::vector<uint8_t> pixels_;
-};
-
-uint64_t nowUs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-bool waitPacket(relay::StreamHub& hub, const std::shared_ptr<relay::StreamHub::Subscriber>& sub,
-                relay::ViewerPacket& out, std::chrono::milliseconds timeout = 3000ms) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    std::optional<relay::ViewerPacket> pkt;
-    std::optional<relay::CursorImage> cur;
-    bool failed = false, more = false;
-    if (hub.popOutbound(sub, pkt, cur, failed, more) && pkt) {
-      out = std::move(*pkt);
-      return true;
-    }
-    require(!failed, "subscriber unexpectedly failed while waiting for packet");
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
 }  // namespace
 
 int main() {
