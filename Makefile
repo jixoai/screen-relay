@@ -10,7 +10,8 @@ BACKENDS ?= x11
 HAS_WAYLAND = $(filter wayland,$(BACKENDS))
 HAS_MACOS = $(filter macos,$(BACKENDS))
 AVAILABLE_BACKENDS = x11 wayland windows macos
-AUDIO_ENABLED = $(if $(filter 0,$(RELAY_AUDIO)),,1)
+RELAY_AUDIO ?= 1
+AUDIO_ENABLED := $(if $(filter 0,$(RELAY_AUDIO)),,1)
 AUDIO_PKGS_linux = $(if $(AUDIO_ENABLED),libpulse)
 AUDIO_SRCS = src/engine/backends/linux/audio.cpp src/engine/backends/windows/audio.cpp src/engine/backends/windows/mix-converter.cpp
 BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst $(AUDIO_PKGS_linux)
@@ -38,11 +39,6 @@ HWENC ?= $(shell pkg-config --exists libavcodec libavutil && echo 1)
 ifeq ($(HWENC),1)
 CODEC_PKGS += libavcodec libavutil
 CODEC_CPPFLAGS += -DRELAY_HWENC
-endif
-RELAY_AUDIO ?= 1
-AUDIO_ENABLED := 1
-ifeq ($(RELAY_AUDIO),0)
-AUDIO_ENABLED := 0
 endif
 ifeq ($(AUDIO_ENABLED),1)
 CODEC_PKGS += opus
@@ -109,7 +105,7 @@ install: relay-engine
 	install -m 0644 dist/viewer/index.html dist/viewer/viewer.js "$(DESTDIR)$(PREFIX)/lib/relay/viewer/"
 	ln -sfn ../lib/relay/relay-engine "$(DESTDIR)$(PREFIX)/bin/relay-engine"
 
-BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(AUDIO_ENABLED)
+BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(if $(AUDIO_ENABLED),1,0)
 
 build/options: FORCE
 	mkdir -p build
