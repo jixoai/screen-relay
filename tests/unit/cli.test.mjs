@@ -787,6 +787,81 @@ test('--stdin reads a pipe that is still being written', async () => {
   } finally { server.close(); }
 });
 
+function wavBytes(rate, channels) {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * channels * 2, 28);
+  header.writeUInt16LE(channels * 2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(2 * channels, 40);
+  return Buffer.concat([header, Buffer.alloc(2 * channels)]);
+}
+
+test('audio record and inject validate their duration, format, and stdout flags', () => {
+  assert.throws(() => parseCommand(['audio', 'record', 'out.wav'], {}), /needs --duration/);
+  assert.throws(() => parseCommand(['audio', 'record', '-', '--duration', '1s', '--json'], {}), /WAV stdout cannot be combined with --json/);
+  const parsed = parseCommand(['audio', 'record', 'x.wav', '--duration', '2m'], {});
+  assert.equal(parsed.command, 'audio');
+  assert.equal(parsed.action, 'record');
+  assert.equal(parsed.file, 'x.wav');
+  assert.equal(parsed.duration, '2m');
+  for (const duration of ['0', '11m', 'fast']) {
+    assert.throws(() => parseCommand(['audio', 'record', 'x.wav', '--duration', duration], {}), /Invalid duration/, duration);
+  }
+  assert.throws(() => parseCommand(['audio', 'inject', 'x.wav', '--duration', '1s'], {}), /--duration only applies/);
+  assert.throws(() => parseCommand(['audio', 'record', 'x.wav', '--duration', '1s', '--format', 'wav'], {}), /--format only applies/);
+});
+
+test('audio inject rejects compressed and wrong-rate files before connecting', () => {
+  const mp3 = join(directory, 'voice.mp3');
+  writeFileSync(mp3, Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]));
+  const wrong = join(directory, 'rate-44100.wav');
+  writeFileSync(wrong, wavBytes(44100, 1));
+  const url = 'http://127.0.0.1:1';
+  for (const [file, pattern] of [[mp3, /MP3 audio is not supported/], [wrong, /44100 Hz/]]) {
+    const result = spawnSync(process.execPath, [cli, 'audio', 'inject', file, '--url', url, '--json'], {
+      encoding: 'utf8', timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, '');
+    const failure = JSON.parse(result.stderr);
+    assert.equal(failure.reason, 'invalid_input', result.stderr);
+    assert.match(failure.message, pattern);
+  }
+});
+
+test('status prints audio output and microphone availability from capabilities', async () => {
+  const { createServer: createHttpServer } = await import('node:http');
+  const server = createHttpServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify(request.url === '/capabilities'
+      ? { version: 1, backend: 'x11', width: 1280, height: 720, audio: true, audio_info: { output: true, microphone: false, mic_demand: true, loopback_mix: false, codecs: ['opus', 'pcm-s16le'], sample_rate: 48000 } }
+      : { frames_encoded: 12 }));
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const child = spawn(process.execPath, [cli, 'status', '--url', `http://127.0.0.1:${server.address().port}`], {
+      timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    assert.equal(await new Promise((resolve) => child.on('close', resolve)), 0, stderr);
+    assert.match(stdout, /Audio output\s+available/);
+    assert.match(stdout, /Microphone\s+unavailable/);
+  } finally { server.close(); }
+});
+
 test('clipboard help describes the fields each subcommand prints', async () => {
   const help = spawnSync(process.execPath, [cli, 'help', 'clipboard', '--json'], { encoding: 'utf8', timeout: 15000 });
   assert.ifError(help.error);
