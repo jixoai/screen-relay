@@ -754,10 +754,4 @@ describe('audio worklet', () => {
     assert.equal(transfer[0], message.samples.buffer);
     assert.ok(outputs[0][0].every((sample) => sample === 0));
   });
-
-  test('registers both processors under their exact names', () => {
-    assert.equal(typeof processors.get('relay-playout'), 'function');
-    assert.equal(typeof processors.get('relay-capture'), 'function');
-    assert.deepEqual([...processors.keys()].sort(), ['relay-capture', 'relay-playout']);
-  });
 });

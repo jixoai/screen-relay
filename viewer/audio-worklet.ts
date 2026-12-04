@@ -23,9 +23,9 @@ export class PlayoutRing {
   private underrunCount = 0;
   private droppedCount = 0;
 
-  constructor(rate: number, targetMs = PLAYOUT_TARGET_MS, capMs = PLAYOUT_CAP_MS) {
-    this.capacity = Math.round(rate * capMs / 1000);
-    this.target = Math.round(rate * targetMs / 1000);
+  constructor(rate: number) {
+    this.capacity = Math.round(rate * PLAYOUT_CAP_MS / 1000);
+    this.target = Math.round(rate * PLAYOUT_TARGET_MS / 1000);
     this.ramp = Math.max(1, Math.round(rate * RAMP_MS / 1000));
     this.channels = [new Float32Array(this.capacity), new Float32Array(this.capacity)];
   }
@@ -156,10 +156,9 @@ class RelayPlayoutProcessor extends AudioWorkletProcessor {
   private scratch = new Float32Array(128);
   private lastLevel: 'buffering' | 'playing';
 
-  constructor(options?: any) {
-    super(options);
-    const processorOptions = options?.processorOptions ?? {};
-    this.ring = new PlayoutRing(sampleRate, processorOptions.targetMs, processorOptions.capMs);
+  constructor() {
+    super();
+    this.ring = new PlayoutRing(sampleRate);
     this.lastLevel = this.ring.level;
     this.port.onmessage = (event: MessageEvent<PlayoutMessage>) => {
       const message = event.data;
