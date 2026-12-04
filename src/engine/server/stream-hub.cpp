@@ -21,6 +21,10 @@ void dropOldestRtcFrame(FlowControl& flow) {
   flow.bytes -= flow.frames.front().bytes;
   flow.frames.pop_front();
 }
+
+bool videoActive(ViewerState state) {
+  return state == ViewerState::awaiting_idr || state == ViewerState::streaming || state == ViewerState::closing;
+}
 }  // namespace
 
 const char* hubStateName(HubState state) {
@@ -38,7 +42,18 @@ const char* viewerStateName(ViewerState state) {
     case ViewerState::disconnected: return "disconnected";
     case ViewerState::awaiting_idr: return "awaiting_idr";
     case ViewerState::streaming: return "streaming";
+    case ViewerState::suspended: return "suspended";
     case ViewerState::closing: return "closing";
+  }
+  return "unknown";
+}
+
+const char* micStateName(MicState state) {
+  switch (state) {
+    case MicState::unavailable: return "unavailable";
+    case MicState::idle: return "idle";
+    case MicState::demanded: return "demanded";
+    case MicState::live: return "live";
   }
   return "unknown";
 }
@@ -65,6 +80,7 @@ bool StreamHub::start(std::string& error) {
 }
 
 void StreamHub::stop() {
+  stopAudio();
   uint32_t old_gen = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -102,7 +118,7 @@ uint64_t StreamHub::driverIdLocked(uint64_t now_us) const {
   uint64_t fallback_rtc = 0;
   uint64_t fallback_watch = 0;
   for (const auto& sub : subscribers_) {
-    if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::closing || sub->failed) continue;
+    if (!sub || !videoActive(sub->state) || sub->failed) continue;
     if (sub->sinks.frame) {
       if (!healthy_rtc_controller && healthyRtcController(*sub, now_us)) healthy_rtc_controller = sub->id;
       if (!fallback_rtc) fallback_rtc = sub->id;
@@ -170,20 +186,124 @@ void StreamHub::pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32
   }
 }
 
+StreamHub::VideoExit StreamHub::videoExitLocked(uint64_t now_us, uint64_t prev_driver) {
+  VideoExit exit;
+  bool video_remains = false;
+  for (const auto& other : subscribers_) {
+    if (other && videoActive(other->state)) {
+      video_remains = true;
+      break;
+    }
+  }
+  if (!video_remains) {
+    if (state_ == HubState::streaming) {
+      exit.end_generation = encoder_generation_;
+      exit.end_session = true;
+      state_ = HubState::idle;
+      active_driver_id_ = 0;
+    }
+    return exit;
+  }
+  const uint64_t next_driver = driverIdLocked(now_us);
+  active_driver_id_ = next_driver;
+  if (next_driver != prev_driver && last_encoder_seq_ > 0) {
+    exit.ack_generation = encoder_generation_;
+    exit.ack_sequence = last_encoder_seq_;
+  }
+  pushDriverFlowLocked(now_us, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
+                       exit.admit_until, exit.push_flow);
+  return exit;
+}
+
+void StreamHub::applyVideoExit(const VideoExit& exit) {
+  if (exit.end_session) {
+    if (exit.end_generation) capture_.endSession(exit.end_generation);
+    return;
+  }
+  if (exit.ack_generation && exit.ack_sequence) {
+    capture_.acknowledge(exit.ack_generation, exit.ack_sequence);
+  }
+  if (exit.push_flow) {
+    capture_.setFlowControl(exit.flow_generation, exit.window, exit.bitrate, exit.paused, exit.admit_until);
+  }
+}
+
 std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, uint32_t viewer_generation,
-                                                         bool clipboard_notices, SubscriberSinks sinks) {
+                                                         bool clipboard_notices, SubscriberSinks sinks,
+                                                         Tracks tracks) {
   auto sub = std::make_shared<Subscriber>();
   sub->role = role;
-  sub->state = ViewerState::awaiting_idr;
+  sub->state = ViewerState::suspended;
   sub->generation = viewer_generation;
   sub->clipboard_notices = clipboard_notices;
   sub->sinks = std::move(sinks);
-  const uint64_t now = nowUs();
-  sub->attached_us = now;
-  sub->awaiting_idr_since_us = now;
-  sub->keyframe_requested_us = now;
+  sub->audio_format = tracks.audio;
+  sub->audio = tracks.audio;
+  sub->attached_us = nowUs();
   sub->flow.configure(settings_.min_bitrate, settings_.start_bitrate, settings_.max_bitrate, settings_.fps);
 
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ == HubState::stopped || state_ == HubState::failed) return nullptr;
+    sub->id = ++next_subscriber_id_;
+    subscribers_.push_back(sub);
+  }
+  if (tracks.video) resumeVideo(sub);
+  if (tracks.audio != AudioFormat::none) reconcileAudioOutput();
+  return sub;
+}
+
+void StreamHub::detach(uint64_t subscriber_id) {
+  VideoExit exit;
+  bool had_audio = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t now = nowUs();
+    const uint64_t prev_driver = active_driver_id_;
+    for (auto it = subscribers_.begin(); it != subscribers_.end(); ++it) {
+      if ((*it)->id != subscriber_id) continue;
+      if (videoActive((*it)->state)) dropUnsentLocked(**it);
+      had_audio = (*it)->audio != AudioFormat::none;
+      (*it)->state = ViewerState::disconnected;
+      (*it)->awaiting_idr_since_us = 0;
+      (*it)->pending.clear();
+      (*it)->pending_cursor.reset();
+      (*it)->flow.reset();
+      (*it)->wire_to_encoder_seq.clear();
+      (*it)->sinks = {};
+      subscribers_.erase(it);
+      exit = videoExitLocked(now, prev_driver);
+      break;
+    }
+  }
+  applyVideoExit(exit);
+  if (had_audio) reconcileAudioOutput();
+}
+
+void StreamHub::suspendVideo(const std::shared_ptr<Subscriber>& sub) {
+  if (!sub) return;
+  VideoExit exit;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sub->state != ViewerState::awaiting_idr && sub->state != ViewerState::streaming) return;
+    const uint64_t now = nowUs();
+    const uint64_t prev_driver = active_driver_id_;
+    dropUnsentLocked(*sub);
+    sub->pending.clear();
+    sub->pending_cursor.reset();
+    sub->last_write_cursor = false;
+    sub->flow.reset();
+    sub->flow.last_encoded = sub->wire_sequence;
+    sub->wire_to_encoder_seq.clear();
+    sub->awaiting_idr_since_us = 0;
+    sub->state = ViewerState::suspended;
+    exit = videoExitLocked(now, prev_driver);
+  }
+  applyVideoExit(exit);
+}
+
+void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) {
+  if (!sub) return;
   bool start_session = false;
   bool request_idr = false;
   uint32_t enc_gen = 0;
@@ -194,10 +314,13 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ == HubState::stopped || state_ == HubState::failed) return nullptr;
+    if (sub->state != ViewerState::suspended) return;
+    if (state_ != HubState::idle && state_ != HubState::streaming) return;
+    const uint64_t now = nowUs();
     const uint64_t prev_driver = active_driver_id_;
-    sub->id = ++next_subscriber_id_;
-    subscribers_.push_back(sub);
+    sub->state = ViewerState::awaiting_idr;
+    sub->awaiting_idr_since_us = now;
+    sub->keyframe_requested_us = now;
     const uint64_t next_driver = driverIdLocked(now);
     active_driver_id_ = next_driver;
     if (state_ == HubState::idle) {
@@ -229,61 +352,6 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
   if (push_flow) {
     capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
   }
-  return sub;
-}
-
-void StreamHub::detach(uint64_t subscriber_id) {
-  bool end_session = false;
-  uint32_t old_enc_gen = 0;
-  uint32_t ack_enc_gen = 0, ack_enc_seq = 0;
-  unsigned window = 1;
-  uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
-  bool paused = false, push_flow = false;
-  const uint64_t now = nowUs();
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t prev_driver = active_driver_id_;
-    for (auto it = subscribers_.begin(); it != subscribers_.end(); ++it) {
-      if ((*it)->id != subscriber_id) continue;
-      (*it)->state = ViewerState::disconnected;
-      (*it)->awaiting_idr_since_us = 0;
-      (*it)->pending.clear();
-      (*it)->pending_cursor.reset();
-      (*it)->flow.reset();
-      (*it)->wire_to_encoder_seq.clear();
-      (*it)->sinks = {};
-      subscribers_.erase(it);
-      break;
-    }
-    if (subscribers_.empty()) {
-      active_driver_id_ = 0;
-      if (state_ == HubState::streaming) {
-        old_enc_gen = encoder_generation_;
-        state_ = HubState::idle;
-        end_session = true;
-      }
-    } else {
-      const uint64_t next_driver = driverIdLocked(now);
-      active_driver_id_ = next_driver;
-      if (next_driver != prev_driver && last_encoder_seq_ > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
-      }
-      pushDriverFlowLocked(now, next_driver, old_enc_gen, window, bitrate, paused, admit_until, push_flow);
-    }
-  }
-
-  if (end_session && old_enc_gen) {
-    capture_.endSession(old_enc_gen);
-    return;
-  }
-  if (ack_enc_gen && ack_enc_seq) {
-    capture_.acknowledge(ack_enc_gen, ack_enc_seq);
-  }
-  if (push_flow) {
-    capture_.setFlowControl(old_enc_gen, window, bitrate, paused, admit_until);
-  }
 }
 
 bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
@@ -313,7 +381,7 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
     last_encoder_seq_ = frame->sequence;
     bool driver_enqueued = false;
     for (auto& sub : subscribers_) {
-      if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::closing || sub->failed) continue;
+      if (!sub || !videoActive(sub->state) || sub->failed) continue;
       if (sub->sinks.frame) {
         if (sub->state == ViewerState::awaiting_idr) {
           if (!frame->keyframe) continue;
@@ -378,7 +446,7 @@ void StreamHub::onCursor(uint32_t encoder_gen, CursorImage&& cursor) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (state_ != HubState::streaming || encoder_gen != encoder_generation_) return;
     for (auto& sub : subscribers_) {
-      if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::closing || sub->failed) continue;
+      if (!sub || !videoActive(sub->state) || sub->failed) continue;
       if (sub->sinks.frame) {
         if (sub->sinks.cursor) rtc_deliveries.emplace_back(sub->generation, sub->sinks.cursor);
       } else {
@@ -420,7 +488,7 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!sub || sub->state == ViewerState::disconnected) {
+    if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::suspended) {
       out_window = 1;
       out_deadline_us = 0;
       out_lowat = 0;
@@ -479,7 +547,8 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
   bool paused = false, push_flow = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!sub || sub->state == ViewerState::disconnected || sub->generation != viewer_generation || !sequence) return false;
+    if (!sub || sub->state == ViewerState::disconnected || sub->state == ViewerState::suspended ||
+        sub->generation != viewer_generation || !sequence) return false;
     if (sub->sinks.frame) {
       const auto it = std::find_if(sub->flow.frames.begin(), sub->flow.frames.end(), [sequence](const auto& frame) {
         return frame.sequence == sequence && frame.sent;
@@ -533,6 +602,7 @@ bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optiona
     failed = true;
     return false;
   }
+  if (sub->state == ViewerState::suspended) return false;
   if (sub->failed) {
     failed = true;
     return false;
@@ -562,6 +632,7 @@ bool StreamHub::timedOut(const std::shared_ptr<Subscriber>& sub, uint64_t now_us
   if (!capture_.error().empty()) return true;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!sub) return true;
+  if (sub->state == ViewerState::suspended) return sub->failed;
   if (sub->state == ViewerState::awaiting_idr && sub->awaiting_idr_since_us &&
       now_us >= sub->awaiting_idr_since_us + FlowControl::timeout_us) {
     return true;
@@ -631,5 +702,327 @@ CaptureStats StreamHub::stats() const { return capture_.stats(); }
 std::string StreamHub::error() const { return capture_.error(); }
 
 std::string StreamHub::profileLevelId() const { return capture_.stats().profile_level_id; }
+
+void StreamHub::setAudioPolicy(AudioPolicy policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  audio_policy_ = policy;
+  bumpAudioRevisionLocked();
+}
+
+bool StreamHub::startAudio(std::unique_ptr<AudioBackend> backend, std::string& error) {
+  if (!backend) {
+    error = "no audio backend";
+    return false;
+  }
+  if (!audio_pipeline_.available()) {
+    error = "audio is disabled in this build";
+    return false;
+  }
+  const AudioCapabilities caps = backend->capabilities();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_backend_) {
+      error = "audio already started";
+      return false;
+    }
+    if (!caps.output && !caps.microphone) {
+      error = "audio backend has no output or microphone";
+      return false;
+    }
+    audio_backend_ = std::move(backend);
+    audio_caps_ = caps;
+    if (caps.output) audio_state_ = HubState::idle;
+    if (caps.microphone) mic_state_ = MicState::idle;
+  }
+  if (caps.microphone) {
+    if (!audio_backend_->startMicDemand([this](bool demanded) { onMicDemand(demanded); })) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      mic_state_ = MicState::unavailable;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bumpAudioRevisionLocked();
+  }
+  reconcileAudioOutput();
+  return true;
+}
+
+void StreamHub::stopAudio() {
+  std::unique_ptr<AudioBackend> backend;
+  bool was_streaming = false;
+  bool mic_available = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    backend = std::move(audio_backend_);
+    was_streaming = audio_state_ == HubState::streaming || audio_state_ == HubState::failed;
+    mic_available = mic_state_ != MicState::unavailable;
+    audio_state_ = HubState::stopped;
+    mic_state_ = MicState::unavailable;
+    for (auto& sub : subscribers_) {
+      if (sub) sub->audio_pending.clear();
+    }
+    bumpAudioRevisionLocked();
+  }
+  if (backend) {
+    if (was_streaming) backend->stopOutput();
+    if (mic_available) backend->stopMicDemand();
+  }
+  {
+    std::lock_guard<std::mutex> lock(mic_mutex_);
+    audio_pipeline_.resetMic();
+  }
+  audio_pipeline_.resetOutput();
+}
+
+void StreamHub::setInputOwner(uint64_t subscriber_id) {
+  bool reset = false;
+  bool flush = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (subscriber_id == input_owner_id_) return;
+    input_owner_id_ = subscriber_id;
+    if (mic_state_ == MicState::live) mic_state_ = MicState::demanded;
+    bumpAudioRevisionLocked();
+    if (mic_state_ != MicState::unavailable) {
+      reset = true;
+      flush = audio_backend_ != nullptr;
+    }
+  }
+  if (reset) {
+    std::lock_guard<std::mutex> lock(mic_mutex_);
+    audio_pipeline_.resetMic();
+  }
+  if (flush && audio_backend_) audio_backend_->flushMic();
+  if (wake_) wake_();
+}
+
+MicResult StreamHub::writeMic(const std::shared_ptr<Subscriber>& sub, AudioFormat format, const uint8_t* data,
+                              size_t size) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!sub || sub->state == ViewerState::disconnected) return MicResult::dropped;
+    if (sub->id != input_owner_id_) return MicResult::dropped;
+    if (mic_state_ == MicState::unavailable) return MicResult::dropped;
+    if (format == AudioFormat::none) return MicResult::dropped;
+  }
+  std::vector<int16_t> samples;
+  {
+    std::lock_guard<std::mutex> lock(mic_mutex_);
+    if (!audio_pipeline_.pushMic(format, data, size)) return MicResult::invalid;
+    audio_pipeline_.drainMic(samples);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mic_state_ == MicState::demanded && sub->id == input_owner_id_) mic_state_ = MicState::live;
+  }
+  if (!samples.empty() && audio_backend_) audio_backend_->writeMicPcm(samples.data(), samples.size());
+  return MicResult::accepted;
+}
+
+void StreamHub::setAudioTrack(const std::shared_ptr<Subscriber>& sub, bool enabled) {
+  if (!sub) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sub->audio_format == AudioFormat::none || sub->state == ViewerState::disconnected) return;
+    sub->audio = enabled ? sub->audio_format : AudioFormat::none;
+    if (!enabled) sub->audio_pending.clear();
+  }
+  reconcileAudioOutput();
+}
+
+void StreamHub::reconcileAudioOutput() {
+  enum class Action : uint8_t { none, start, stop };
+  Action action = Action::none;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool wanted = std::any_of(subscribers_.begin(), subscribers_.end(),
+        [](const std::shared_ptr<Subscriber>& sub) { return sub && sub->audio != AudioFormat::none; });
+    if (audio_state_ == HubState::idle && wanted) {
+      audio_state_ = HubState::streaming;
+      action = Action::start;
+    } else if (audio_state_ == HubState::streaming && !wanted) {
+      audio_state_ = HubState::idle;
+      action = Action::stop;
+    }
+  }
+  if (action == Action::none || !audio_backend_) return;
+  if (action == Action::stop) {
+    audio_backend_->stopOutput();
+    audio_pipeline_.resetOutput();
+    return;
+  }
+  if (audio_backend_->startOutput(
+          [this](const int16_t* pcm, size_t frames, uint64_t capture_us) { onAudio(pcm, frames, capture_us); },
+          [this](const std::string& message) { onAudioError(message); })) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  audio_state_ = HubState::failed;
+  audio_error_ = "audio output failed to start";
+  for (auto& sub : subscribers_) {
+    if (sub) sub->audio_pending.clear();
+  }
+  bumpAudioRevisionLocked();
+}
+
+void StreamHub::onAudio(const int16_t* interleaved_stereo, size_t frames, uint64_t capture_us) {
+  AudioDemand demand;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_state_ != HubState::streaming) return;
+    for (const auto& sub : subscribers_) {
+      if (!sub) continue;
+      if (sub->audio == AudioFormat::opus) demand.opus = true;
+      else if (sub->audio == AudioFormat::pcm) demand.pcm = true;
+    }
+  }
+
+  std::vector<std::shared_ptr<const AudioFrame>> emitted =
+      audio_pipeline_.feed(interleaved_stereo, frames, capture_us, demand);
+  if (emitted.empty()) return;
+
+  using AudioRtcDelivery = std::tuple<std::function<void(uint32_t, const AudioPacket&)>, uint32_t, AudioPacket>;
+  std::vector<AudioRtcDelivery> rtc_deliveries;
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_state_ != HubState::streaming) return;
+    for (const auto& frame : emitted) {
+      for (auto& sub : subscribers_) {
+        if (!sub || sub->audio == AudioFormat::none || sub->failed) continue;
+        if (sub->state == ViewerState::disconnected) continue;
+        if (sub->audio == AudioFormat::opus && frame->opus.empty()) continue;
+        if (sub->audio == AudioFormat::pcm && frame->pcm.empty()) continue;
+        ++sub->audio_sequence;
+        if (!sub->audio_sequence) ++sub->audio_sequence;
+        const AudioPacket packet{sub->audio_sequence, frame};
+        if (sub->sinks.audio) {
+          rtc_deliveries.emplace_back(sub->sinks.audio, sub->generation, packet);
+        } else {
+          const bool was_empty = sub->audio_pending.empty();
+          sub->audio_pending.push_back(packet);
+          if (sub->audio_pending.size() > max_audio_pending) sub->audio_pending.pop_front();
+          if (was_empty) wake = true;
+        }
+      }
+    }
+  }
+  for (const auto& [sink, generation, packet] : rtc_deliveries) sink(generation, packet);
+  if (wake && wake_) wake_();
+}
+
+void StreamHub::onAudioError(const std::string& message) {
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audio_state_ == HubState::idle || audio_state_ == HubState::streaming) {
+      audio_state_ = HubState::failed;
+      audio_error_ = message;
+      for (auto& sub : subscribers_) {
+        if (sub) sub->audio_pending.clear();
+      }
+      bumpAudioRevisionLocked();
+      changed = true;
+    }
+  }
+  if (changed && wake_) wake_();
+}
+
+void StreamHub::onMicDemand(bool demanded) {
+  bool reset = false;
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mic_state_ == MicState::unavailable) return;
+    if (demanded && mic_state_ == MicState::idle) {
+      mic_state_ = MicState::demanded;
+      bumpAudioRevisionLocked();
+      changed = true;
+    } else if (!demanded && (mic_state_ == MicState::demanded || mic_state_ == MicState::live)) {
+      mic_state_ = MicState::idle;
+      bumpAudioRevisionLocked();
+      reset = true;
+      changed = true;
+    }
+  }
+  if (reset) {
+    std::lock_guard<std::mutex> lock(mic_mutex_);
+    audio_pipeline_.resetMic();
+  }
+  if (changed && wake_) wake_();
+}
+
+bool StreamHub::popAudio(const std::shared_ptr<Subscriber>& sub, uint64_t now_us, AudioPacket& packet,
+                         bool& more_pending) {
+  more_pending = false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!sub || sub->state == ViewerState::disconnected) return false;
+  while (!sub->audio_pending.empty()) {
+    const uint64_t capture_us = sub->audio_pending.front().frame->capture_us;
+    const uint64_t age = now_us > capture_us ? now_us - capture_us : 0;
+    if (age > audio_max_age_us) {
+      sub->audio_pending.pop_front();
+      continue;
+    }
+    break;
+  }
+  if (sub->audio_pending.empty()) return false;
+  packet = std::move(sub->audio_pending.front());
+  sub->audio_pending.pop_front();
+  more_pending = !sub->audio_pending.empty();
+  return true;
+}
+
+AudioStatus StreamHub::audioStatus(const std::shared_ptr<Subscriber>& sub) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  AudioStatus status;
+  uint8_t flags = 0;
+  if (audio_state_ == HubState::idle || audio_state_ == HubState::streaming) flags |= audio_state_output;
+  if (sub && sub->role != SubscriberRole::watch && mic_state_ != MicState::unavailable) flags |= audio_state_mic;
+  if (sub && (mic_state_ == MicState::demanded || mic_state_ == MicState::live) && sub->id == input_owner_id_) {
+    flags |= audio_state_mic_demand;
+  }
+  if (audio_backend_ && audio_caps_.loopback_mix) flags |= audio_state_loopback_mix;
+  if (audio_policy_.background_continue) flags |= audio_state_bg_continue;
+  if (audio_policy_.echo_cancellation) flags |= audio_state_aec;
+  if (audio_policy_.noise_suppression) flags |= audio_state_ns;
+  if (audio_policy_.auto_gain_control) flags |= audio_state_agc;
+  status.flags = flags;
+  status.revision = audio_revision_;
+  return status;
+}
+
+HubState StreamHub::audioState() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return audio_state_;
+}
+
+MicState StreamHub::micState() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return mic_state_;
+}
+
+AudioCapabilities StreamHub::audioCapabilities() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  AudioCapabilities caps = audio_caps_;
+  caps.output = audio_state_ == HubState::idle || audio_state_ == HubState::streaming;
+  caps.microphone = mic_state_ != MicState::unavailable;
+  caps.mic_demand = caps.microphone && audio_caps_.mic_demand;
+  caps.loopback_mix = audio_backend_ != nullptr && audio_caps_.loopback_mix;
+  return caps;
+}
+
+AudioPolicy StreamHub::audioPolicy() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return audio_policy_;
+}
+
+std::string StreamHub::audioError() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return audio_error_;
+}
+
+void StreamHub::bumpAudioRevisionLocked() {
+  if (!++audio_revision_) audio_revision_ = 1;
+}
 
 }  // namespace relay

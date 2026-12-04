@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio.hpp"
 #include "core/capture.hpp"
 #include "core/flow.hpp"
 #include <cstdint>
@@ -13,17 +14,23 @@
 
 namespace relay {
 
-/** Explicit lifecycle state of the single shared encoding pipeline. */
+/** Explicit lifecycle state of a shared pipeline; StreamHub keeps one for video and an independent one for desktop audio. */
 enum class HubState : uint8_t { stopped, idle, streaming, failed };
 
-/** Explicit per-subscriber delivery state inside StreamHub. */
-enum class ViewerState : uint8_t { disconnected, awaiting_idr, streaming, closing };
+/** Explicit per-subscriber video delivery state inside StreamHub; suspended subscribers receive no video and never drive flow control. */
+enum class ViewerState : uint8_t { disconnected, awaiting_idr, streaming, suspended, closing };
+
+/** Explicit lifecycle of the engine virtual microphone. */
+enum class MicState : uint8_t { unavailable, idle, demanded, live };
 
 /** Returns a stable lowercase name for a HubState value. */
 const char* hubStateName(HubState state);
 
 /** Returns a stable lowercase name for a ViewerState value. */
 const char* viewerStateName(ViewerState state);
+
+/** Returns a stable lowercase name for a MicState value. */
+const char* micStateName(MicState state);
 
 /** Role of a subscriber attached to StreamHub. */
 enum class SubscriberRole : uint8_t { controller, watch, rtc };
@@ -33,6 +40,27 @@ struct ViewerPacket {
   uint32_t sequence = 0;
   std::shared_ptr<const EncodedFrame> frame;
 };
+
+/** Queued audio frame paired with the subscriber's own monotonic audio sequence number. */
+struct AudioPacket {
+  uint32_t sequence = 0;
+  std::shared_ptr<const AudioFrame> frame;
+};
+
+/** Type 10 audio state for one subscriber: audio_state_* flags and the hub-wide revision. */
+struct AudioStatus {
+  uint8_t flags = 0;
+  uint16_t revision = 0;
+};
+
+/** Tracks a subscriber asks for when it attaches. */
+struct SubscriberTracks {
+  bool video = true;
+  AudioFormat audio = AudioFormat::none;
+};
+
+/** Outcome of one inbound mic packet. */
+enum class MicResult : uint8_t { accepted, dropped, invalid };
 
 /** Transport-independent shared stream broadcaster owning one CaptureEncoder for all viewers. */
 class StreamHub {
@@ -44,7 +72,12 @@ class StreamHub {
     RtcSink frame;
     std::function<void(uint32_t generation, const CursorImage&)> cursor;
     std::function<void(uint32_t generation)> clipboard;
+    std::function<void(uint32_t generation, const AudioPacket&)> audio;
   };
+
+  using Tracks = SubscriberTracks;
+
+  static constexpr size_t max_audio_pending = 10;
 
   struct Subscriber {
     uint64_t id = 0;
@@ -68,6 +101,10 @@ class StreamHub {
     uint64_t flow_timer_due_us = 0;
     std::vector<uint8_t> received;
     std::deque<std::pair<uint32_t, uint32_t>> wire_to_encoder_seq;
+    AudioFormat audio_format = AudioFormat::none;
+    AudioFormat audio = AudioFormat::none;
+    uint32_t audio_sequence = 0;
+    std::deque<AudioPacket> audio_pending;
     SubscriberSinks sinks;
   };
 
@@ -82,9 +119,9 @@ class StreamHub {
   /** Stops the capture and encode worker and clears all subscribers; transitions to stopped. */
   void stop();
 
-  /** Attaches a subscriber; transitions idle -> streaming on first attach, or requests an IDR on join. */
+  /** Attaches a subscriber; a video subscriber starts capture or requests an IDR, and tracks.video = false starts it suspended. */
   std::shared_ptr<Subscriber> attach(SubscriberRole role, uint32_t viewer_generation, bool clipboard_notices,
-                                     SubscriberSinks sinks = {});
+                                     SubscriberSinks sinks = {}, Tracks tracks = {});
   /** Detaches a subscriber; seamlessly hands off flow control or transitions streaming -> idle when empty. */
   void detach(uint64_t subscriber_id);
 
@@ -96,6 +133,35 @@ class StreamHub {
   /** Records a viewer ACK for sequence; advances encoder admission when this subscriber drives flow control. */
   bool acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t viewer_generation, uint32_t sequence,
                    uint64_t now_us, uint64_t wait_us);
+
+  /** Moves a subscriber to suspended, dropping its unsent video and ending the capture session when no video subscriber remains. */
+  void suspendVideo(const std::shared_ptr<Subscriber>& sub);
+  /** Moves a suspended subscriber to awaiting_idr and requests an IDR, starting capture when it is the only video subscriber. */
+  void resumeVideo(const std::shared_ptr<Subscriber>& sub);
+  /** Starts or stops desktop audio for a subscriber that negotiated audio; legacy subscribers are ignored. */
+  void setAudioTrack(const std::shared_ptr<Subscriber>& sub, bool enabled);
+
+  /** Sets the host audio policy that type 10 and /capabilities report, with or without a backend. */
+  void setAudioPolicy(AudioPolicy policy);
+  /** Takes ownership of the audio backend and moves audio to idle and the mic to idle as its capabilities allow; never touches video. */
+  bool startAudio(std::unique_ptr<AudioBackend> backend, std::string& error);
+  /** Stops audio output and mic demand, releases the backend, and returns audio to stopped. */
+  void stopAudio();
+  /** Records which subscriber owns input, 0 for none; an owner change moves live to demanded, flushes buffered mic audio, and resets the decoder. */
+  void setInputOwner(uint64_t subscriber_id);
+  /** Accepts one mic packet when sub owns input and the microphone is demanded or live, moving demanded to live. */
+  MicResult writeMic(const std::shared_ptr<Subscriber>& sub, AudioFormat format, const uint8_t* data, size_t size);
+  /** Pops the next audio packet for a WebSocket subscriber, discarding packets captured more than audio_max_age_us before now_us. */
+  bool popAudio(const std::shared_ptr<Subscriber>& sub, uint64_t now_us, AudioPacket& packet, bool& more_pending);
+  /** Returns the type 10 flags and hub-wide revision for sub. */
+  AudioStatus audioStatus(const std::shared_ptr<Subscriber>& sub) const;
+  HubState audioState() const;
+  MicState micState() const;
+  /** Backend capabilities limited to what is running now: output only while audio is idle or streaming, microphone only while the mic is not unavailable. */
+  AudioCapabilities audioCapabilities() const;
+  AudioPolicy audioPolicy() const;
+  /** The last audio failure reason, empty while audio has not failed. */
+  std::string audioError() const;
 
   /** Requests an IDR on the shared encoder without restarting the capture session. */
   void requestKeyframe();
@@ -122,6 +188,12 @@ class StreamHub {
   std::string profileLevelId() const;
 
  private:
+  void onAudio(const int16_t* interleaved_stereo, size_t frames, uint64_t capture_us);
+  void onAudioError(const std::string& message);
+  void onMicDemand(bool demanded);
+  void bumpAudioRevisionLocked();
+  /** Moves audio between idle and streaming to match the subscribers that want audio, starting or stopping backend output outside the lock. */
+  void reconcileAudioOutput();
   bool onFrame(std::shared_ptr<const EncodedFrame> frame);
   void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
   uint32_t nextGenerationLocked();
@@ -129,6 +201,21 @@ class StreamHub {
   void dropUnsentLocked(Subscriber& sub);
   void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
                             uint64_t& bitrate, bool& paused, uint64_t& admit_until, bool& should_push) const;
+
+  /** Post-exit video decision carried out after the caller releases the lock. */
+  struct VideoExit {
+    bool end_session = false;
+    uint32_t end_generation = 0;
+    uint32_t ack_generation = 0, ack_sequence = 0;
+    uint32_t flow_generation = 0;
+    unsigned window = 1;
+    uint64_t bitrate = 0, admit_until = 0;
+    bool paused = false, push_flow = false;
+  };
+  /** Decides under the lock whether a subscriber exit ends video or hands the driver to the remaining video subscribers. */
+  VideoExit videoExitLocked(uint64_t now_us, uint64_t prev_driver);
+  /** Applies a VideoExit after the lock is released: endSession, or acknowledge plus setFlowControl. */
+  void applyVideoExit(const VideoExit& exit);
 
   CaptureSettings settings_;
   WakeCallback wake_;
@@ -141,6 +228,16 @@ class StreamHub {
   uint64_t last_non_controller_idr_us_ = 0;
   uint64_t next_subscriber_id_ = 0;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;
+  std::unique_ptr<AudioBackend> audio_backend_;
+  AudioPipeline audio_pipeline_;
+  AudioCapabilities audio_caps_;
+  AudioPolicy audio_policy_;
+  HubState audio_state_ = HubState::stopped;
+  MicState mic_state_ = MicState::unavailable;
+  uint64_t input_owner_id_ = 0;
+  uint16_t audio_revision_ = 1;
+  std::string audio_error_;
+  std::mutex mic_mutex_;
 };
 
 }  // namespace relay
