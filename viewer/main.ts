@@ -1,7 +1,14 @@
 import {
-  CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeInput, encodeInputRecord, h264Codec,
-  isLoopback, parseMessage, socketTarget, validToken, type InputEvent, type Message,
+  CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
+  encodeTrackMask, h264Codec, isLoopback, parseMessage, socketTarget, streamPath, validToken, type InputEvent, type Message,
 } from '../src/protocol/index.js';
+import {
+  audible, audioView, effectiveSettings, initialAudio, micOpen, micSending, reduceAudio,
+  type AudioEffect, type AudioEvent, type AudioModel, type AudioSettings, type Codec, type MicConstraints, type TrackMask,
+} from './audio-state.js';
+
+/** The `AudioWorkletGlobalScope` module source, inlined by `build.mjs` because the engine serves only the page and `viewer.js`. */
+declare const __RELAY_AUDIO_WORKLET__: string;
 
 const keys = HID_KEYS;
 const canvas = document.querySelector('#screen') as HTMLCanvasElement,
@@ -453,11 +460,11 @@ type FrameMark = { generation: number; sequence: number; arrived: number };
 /** One WebRTC events channel: the frame marks, cursor images, and clipboard notices the engine pushes beside the media. */
 type RtcEvents = {
   channel: RTCDataChannel; live: boolean; generation: number; cursor?: Extract<Message, { type: 'cursor' }>;
-  clipboard: boolean; mark?: FrameMark; scheduled: boolean;
+  clipboard: boolean; mark?: FrameMark; scheduled: boolean; audioState?: Extract<Message, { type: 'audioState' }>;
 };
 /** A background WebRTC attempt that runs beside the WebSocket stream until its video is ready to take over. */
 type RtcProbeSession = {
-  pc?: RTCPeerConnection; input?: RTCDataChannel; events?: RtcEvents; session?: string; timer: any;
+  pc?: RTCPeerConnection; input?: RTCDataChannel; events?: RtcEvents; audio?: RTCRtpTransceiver; session?: string; timer: any;
   connected: boolean; presenting: boolean; attached: boolean; done: boolean;
 };
 let liveEvents: RtcEvents | undefined, probe: RtcProbeSession | undefined;
@@ -520,10 +527,19 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
     events.generation = mark.generation;
     events.mark = { ...mark, arrived: performance.now() };
     scheduleRtcAck(events);
+    if (events.live && audio.video.state === 'resuming') {
+      dispatchAudio({ type: 'video-resumed' });
+      setStatus(`${viewOnly ? 'Live · view only' : 'Live · you have control'} · WebRTC`);
+    }
     return;
   }
   let message: Message;
   try { message = parseMessage(data); } catch (error) { return; }
+  if (message.type === 'audioState') {
+    if (events.live) receiveAudioState(message, 'rtc');
+    else events.audioState = message;
+    return;
+  }
   if (message.type === 'cursor') {
     if (!events.live) { events.cursor = message; return; }
     try { receiveCursor(message); } catch (error) {}
@@ -533,8 +549,12 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
   if (!events.live) { events.clipboard = true; return; }
   remoteClipboardChanged();
 }
-/** Builds a receive-only video peer connection with the engine's ICE servers and its channels for input and events. */
-function createPeer(config: RtcConfig, live: boolean): { peer: RTCPeerConnection; input: RTCDataChannel; events: RtcEvents } {
+/**
+ * Builds a receive-only video peer connection with the engine's ICE servers and its channels for input and events. When the
+ * viewer takes audio it also negotiates one Opus transceiver up front, `sendrecv` while controlling and `recvonly` when view
+ * only, so the microphone later switches with `replaceTrack` and never renegotiates.
+ */
+function createPeer(config: RtcConfig, live: boolean): { peer: RTCPeerConnection; input: RTCDataChannel; events: RtcEvents; audio?: RTCRtpTransceiver } {
   const peer = new RTCPeerConnection({ iceServers: config.iceServers ?? [] });
   const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
   const codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs;
@@ -551,11 +571,30 @@ function createPeer(config: RtcConfig, live: boolean): { peer: RTCPeerConnection
   const events: RtcEvents = { channel: peer.createDataChannel('events', { ordered: true }), live, generation: 0, clipboard: false, scheduled: false };
   events.channel.binaryType = 'arraybuffer';
   events.channel.onmessage = (e: MessageEvent) => { if (e.data instanceof ArrayBuffer) receiveEvents(events, e.data); };
-  return { peer, input, events };
+  const audio = streamAudio() ? peer.addTransceiver('audio', { direction: viewOnly ? 'recvonly' : 'sendrecv' }) : undefined;
+  return { peer, input, events, audio };
+}
+/** Asks for stereo Opus without in-band FEC on every Opus payload type in an offer, adding the fmtp line where one is missing. */
+function opusOffer(sdp: string): string {
+  const types = new Set([...sdp.matchAll(/^a=rtpmap:(\d+) opus\/48000\/2\r?$/gim)].map((match) => match[1]));
+  if (!types.size) return sdp;
+  const tuned = new Set<string>();
+  const lines = sdp.split('\r\n').map((line) => {
+    const fmtp = /^a=fmtp:(\d+) (.*)$/.exec(line);
+    if (!fmtp || !types.has(fmtp[1])) return line;
+    tuned.add(fmtp[1]);
+    const params = fmtp[2].split(';').map((param) => param.trim()).filter((param) => param && !/^(useinbandfec|stereo)=/i.test(param));
+    return `a=fmtp:${fmtp[1]} ${[...params, 'stereo=1'].join(';')}`;
+  });
+  return lines.flatMap((line) => {
+    const rtpmap = /^a=rtpmap:(\d+) opus\/48000\/2$/i.exec(line);
+    return rtpmap && !tuned.has(rtpmap[1]) ? [line, `a=fmtp:${rtpmap[1]} stereo=1`] : [line];
+  }).join('\r\n');
 }
 /** Exchanges one non-trickle offer for the engine's answer and returns the URL of the session it created. */
 async function negotiate(peer: RTCPeerConnection): Promise<string> {
-  await peer.setLocalDescription(await peer.createOffer());
+  const offer = await peer.createOffer();
+  await peer.setLocalDescription({ type: offer.type, sdp: opusOffer(offer.sdp ?? '') });
   await new Promise<void>((done) => {
     if (peer.iceGatheringState === 'complete') { done(); return; }
     const timer = setTimeout(done, 2000);
@@ -667,6 +706,8 @@ function endRtc(): Promise<void> | undefined {
   const session = rtcSession;
   rtcSession = undefined;
   video.srcObject = null;
+  rtcAudio = undefined;
+  if (peer) detachRtcAudio(peer);
   return session ? deleteRtc(session) : undefined;
 }
 /** Continues the stream over WebSocket after WebRTC failed, once the engine has ended the old session. */
@@ -676,6 +717,7 @@ function fallbackToWs(reason: string) {
   fellBackToReason = reason;
   const owner = ++epoch;
   transport = { state: 'rtc-fallback-ws', reason };
+  dispatchAudio({ type: 'link', link: 'fallback' });
   const pendingDelete = endRtc();
   if (!pendingDelete) {
     reset();
@@ -704,6 +746,7 @@ function failRtc(reason: string, fallback = rtcFallback) {
   video.hidden = true;
   canvas.hidden = false;
   transport = { state: 'rtc-failed', reason };
+  dispatchAudio({ type: 'link', link: 'closed' });
   setStatus(`WebRTC failed: ${reason}`);
 }
 /** Opens the WebRTC path: the engine's ICE servers, a non-trickle offer, and input over the `input` data channel. */
@@ -718,18 +761,25 @@ async function connectRtc() {
   canvas.hidden = true;
   video.hidden = false;
   transport = { state: 'rtc-connecting', fallback: rtcFallback };
+  dispatchAudio({ type: 'link', link: 'closed' });
   setStatus('Connecting… · WebRTC');
   loadCapabilities();
   try {
     const config = await rtcConfig();
     if (current !== epoch) return;
     if (!config?.enabled) throw new Error('the engine does not offer WebRTC');
-    const { peer, input, events } = createPeer(config, true);
+    const { peer, input, events, audio: transceiver } = createPeer(config, true);
     pc = peer;
     channel = input;
     eventsChannel = events.channel;
     liveEvents = events;
-    peer.ontrack = (e) => { if (current === epoch) video.srcObject = e.streams[0] ?? new MediaStream([e.track]); };
+    rtcAudio = transceiver;
+    routeMic();
+    peer.ontrack = (e) => {
+      if (current !== epoch) return;
+      if (e.track.kind === 'audio') attachRtcAudio(peer, e.track);
+      else video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+    };
     bindRtcSession(peer, rtcFallback, current);
     const session = await negotiate(peer);
     if (current !== epoch) { deleteRtc(session); return; }
@@ -744,7 +794,7 @@ function canProbeRtc(): boolean {
   return transportMode === 'auto' && !probeAttempted && !fellBackToWs;
 }
 function maybeProbeRtc() {
-  if (!canProbeRtc() || !rtcOffered || probe) return;
+  if (!canProbeRtc() || !rtcOffered || probe || audio.video.state !== 'active') return;
   if (transport.state !== 'ws-live' || transport.rtcProbe !== 'idle') return;
   probeRtcUpgrade();
 }
@@ -762,6 +812,7 @@ function abandonProbe(reason: string) {
   }
   if (attempt.session) deleteRtc(attempt.session);
   if (attempt.attached && !pc) video.srcObject = null;
+  if (attempt.pc) detachRtcAudio(attempt.pc);
   if (transport.state === 'ws-live') transport = { state: 'ws-live', rtcProbe: 'unavailable' };
 }
 /** Takes the stream over to WebRTC once the probe is connected and its video is actually playing, leaving the canvas untouched until then. */
@@ -785,11 +836,15 @@ function tryCutOver(attempt: RtcProbeSession) {
   liveEvents = events;
   events.live = true;
   rtcSession = attempt.session;
+  rtcAudio = attempt.audio;
   generation = events.generation;
   ready = true;
   video.hidden = false;
   canvas.hidden = true;
   transport = { state: 'rtc-live', fallback: true };
+  if (events.audioState) receiveAudioState(events.audioState, 'rtc');
+  else dispatchAudio({ type: 'link', link: 'rtc' });
+  crossFadeToRtc();
   countPresentedFrames();
   void sampleRtc();
   bindRtcSession(attempt.pc, true, epoch);
@@ -816,12 +871,15 @@ async function probeRtcUpgrade() {
     if (probe !== attempt) return;
     if (current !== epoch) { abandonProbe('the stream reconnected'); return; }
     if (!config?.enabled) { abandonProbe('the engine does not offer WebRTC'); return; }
-    const { peer, input, events } = createPeer(config, false);
+    const { peer, input, events, audio: transceiver } = createPeer(config, false);
     attempt.pc = peer;
     attempt.input = input;
     attempt.events = events;
+    attempt.audio = transceiver;
+    routeMic();
     peer.ontrack = (e) => {
       if (probe !== attempt) return;
+      if (e.track.kind === 'audio') { attachRtcAudio(peer, e.track); return; }
       attempt.attached = true;
       video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
     };
@@ -875,6 +933,481 @@ async function rtcStatsSnapshot() {
   return result;
 }
 (window as any).__relayRtcStats = rtcStatsSnapshot;
+/** WebCodecs configuration for the engine's 48 kHz stereo Opus desktop audio, as raw packets without a description. */
+const OPUS_DECODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
+/** WebCodecs configuration for 20 ms mono Opus microphone packets. */
+const OPUS_ENCODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, opus: { format: 'opus', frameDuration: 20000 } };
+/** How long WebSocket playout and WebRTC audio cross-fade at cutover, and how long volume changes ramp, in ms. */
+const CROSS_FADE_MS = 15;
+/** How long a new audio context may stay suspended before the viewer treats autoplay as blocked, in ms. */
+const AUTOPLAY_CHECK_MS = 300;
+const audioElement = document.querySelector('#audio') as HTMLAudioElement;
+const audioPill = document.querySelector('#audio-pill') as HTMLButtonElement, micPill = document.querySelector('#mic-pill') as HTMLButtonElement;
+const micIndicator = document.querySelector('#mic-indicator') as HTMLElement, micIndicatorLabel = document.querySelector('#mic-indicator-label') as HTMLElement;
+const audioMute = document.querySelector('#audio-mute') as HTMLButtonElement, audioVolume = document.querySelector('#audio-volume') as HTMLInputElement;
+const audioReason = document.querySelector('#audio-reason') as HTMLElement, audioBackground = document.querySelector('#audio-background') as HTMLInputElement;
+const micStatus = document.querySelector('#mic-status') as HTMLElement, micReason = document.querySelector('#mic-reason') as HTMLElement;
+const micMute = document.querySelector('#mic-mute') as HTMLButtonElement, micBlock = document.querySelector('#mic-block') as HTMLButtonElement;
+const micDevice = document.querySelector('#mic-device') as HTMLSelectElement;
+const micProcessing = [
+  [document.querySelector('#mic-aec') as HTMLInputElement, 'echoCancellation'],
+  [document.querySelector('#mic-ns') as HTMLInputElement, 'noiseSuppression'],
+  [document.querySelector('#mic-agc') as HTMLInputElement, 'autoGainControl'],
+] as const;
+const audioStats = { received: 0, posted: 0, micSent: 0, masks: [] as TrackMask[] };
+/** Which desktop audio format the stream asks for; unknown until WebCodecs answers, and `none` without an audio worklet. */
+let audioCodec: Codec | undefined = typeof AudioContext === 'function' && typeof AudioWorkletNode === 'function' ? undefined : 'none';
+/** How microphone audio travels over the WebSocket stream: Opus when WebCodecs can encode it, PCM16 otherwise. */
+let micFormat: 'opus' | 'pcm' = 'pcm';
+const audioSupport: Promise<Codec> = audioCodec ? Promise.resolve(audioCodec) : probeAudio();
+let audio: AudioModel = newAudioModel();
+/** Picks Opus when WebCodecs decodes raw Opus, PCM16 otherwise, and Opus for the microphone when WebCodecs encodes it. */
+async function probeAudio(): Promise<Codec> {
+  const check = (codec: any, config: object) => codec?.isConfigSupported
+    ? codec.isConfigSupported(config).then((result: any) => result?.supported === true ? 'yes' : 'no', () => 'no')
+    : Promise.resolve('no');
+  const [output, input] = await Promise.all([check((globalThis as any).AudioDecoder, OPUS_DECODER), check((globalThis as any).AudioEncoder, OPUS_ENCODER)]);
+  micFormat = input === 'yes' ? 'opus' : 'pcm';
+  audioCodec = output === 'yes' ? 'opus' : 'pcm';
+  audio = newAudioModel(audio);
+  renderAudio();
+  return audioCodec;
+}
+/** Builds the audio model for this page, keeping the permission and settings an earlier model already learned. */
+function newAudioModel(previous?: AudioModel): AudioModel {
+  return initialAudio({
+    codec: audioCodec ?? 'pcm', page: isLoopback(location.hostname) ? 'loopback' : 'remote', input: viewOnly ? 'viewing' : 'controlling',
+    permission: previous?.permission, settings: previous?.settings ?? storedAudioSettings(),
+  });
+}
+/** The `audio` query value for the stream, or nothing when this browser cannot play WebSocket audio. */
+function streamAudio(): 'opus' | 'pcm' | undefined {
+  return audioCodec === 'opus' || audioCodec === 'pcm' ? audioCodec : undefined;
+}
+function storedAudioSettings(): Partial<AudioSettings> {
+  const settings: Partial<AudioSettings> = {};
+  const volume = stored('relay.audio.volume');
+  if (volume !== null && Number.isFinite(Number(volume))) settings.volume = clamp(Number(volume), 0, 1);
+  const device = stored('relay.audio.device');
+  if (device) settings.deviceId = device;
+  const background = stored('relay.audio.background');
+  if (background === 'continue' || background === 'pause') settings.background = background;
+  for (const [key, name] of [['echoCancellation', 'aec'], ['noiseSuppression', 'ns'], ['autoGainControl', 'agc']] as const) {
+    const value = stored(`relay.audio.${name}`);
+    if (value === 'on' || value === 'off') settings[key] = value;
+  }
+  return settings;
+}
+function storeAudioSettings(settings: AudioSettings) {
+  store('relay.audio.volume', String(settings.volume));
+  store('relay.audio.device', settings.deviceId);
+  store('relay.audio.background', settings.background);
+  store('relay.audio.aec', settings.echoCancellation);
+  store('relay.audio.ns', settings.noiseSuppression);
+  store('relay.audio.agc', settings.autoGainControl);
+}
+/** Runs one event through the audio reducer, redraws the audio surfaces, and carries out the effects it asks for. */
+function dispatchAudio(event: AudioEvent) {
+  const result = reduceAudio(audio, event);
+  audio = result.model;
+  renderAudio();
+  for (const effect of result.effects) runAudioEffect(effect);
+}
+function runAudioEffect(effect: AudioEffect) {
+  switch (effect.type) {
+    case 'open-mic': openMic(effect.requestId, effect.constraints); return;
+    case 'stop-mic': stopMic(effect.requestId); return;
+    case 'start-grace': setTimeout(() => dispatchAudio({ type: 'mic-grace-expired', requestId: effect.requestId }), effect.ms); return;
+    case 'start-output': startOutput(); return;
+    case 'track-mask': sendTrackMask(effect.mask); return;
+    case 'release-input': release(); return;
+    case 'teardown': pauseHidden(); return;
+    case 'reconnect': retry = 0; connect(); return;
+  }
+}
+function changeAudioSettings(settings: Partial<Omit<AudioSettings, 'output'>>) {
+  dispatchAudio({ type: 'settings', settings });
+  storeAudioSettings(audio.settings);
+}
+/** The page's one audio context, the gain that carries volume and the cross-fade, and the gain value it is ramping to. */
+type AudioGraph = { context: AudioContext; gain: GainNode; target: number; ready: Promise<AudioWorkletNode> };
+let graph: AudioGraph | undefined, playout: AudioWorkletNode | undefined, opusDecoder: AudioDecoder | undefined;
+let workletState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle', playoutLevel: 'none' | 'buffering' | 'playing' = 'none';
+/** Creates the audio context and starts loading the playout worklet the first time output is wanted. */
+function ensureGraph(): AudioGraph | undefined {
+  if (graph) return graph;
+  try {
+    const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    const gain = context.createGain();
+    gain.gain.value = 0;
+    gain.connect(context.destination);
+    context.onstatechange = () => {
+      if (context.state === 'running' && audio.autoplay !== 'allowed') dispatchAudio({ type: 'autoplay', autoplay: 'allowed' });
+    };
+    const created: AudioGraph = { context, gain, target: 0, ready: loadPlayout(context, gain) };
+    created.ready.catch(() => {});
+    graph = created;
+    renderAudio();
+    return created;
+  } catch (error: any) {
+    dispatchAudio({ type: 'output-failed', reason: error?.message || 'no audio context' });
+    return undefined;
+  }
+}
+/** Loads the inlined worklet module from a Blob URL and connects the playout ring to the output gain. */
+async function loadPlayout(context: AudioContext, gain: GainNode): Promise<AudioWorkletNode> {
+  workletState = 'loading';
+  const url = URL.createObjectURL(new Blob([__RELAY_AUDIO_WORKLET__], { type: 'text/javascript' }));
+  try {
+    await context.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(context, 'relay-playout', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    node.port.onmessage = (e: MessageEvent) => {
+      if (e.data?.type !== 'level' || playout !== node) return;
+      playoutLevel = e.data.level;
+      dispatchAudio({ type: 'playout', level: e.data.level });
+    };
+    node.connect(gain);
+    playout = node;
+    workletState = 'ready';
+    return node;
+  } catch (error) {
+    workletState = 'failed';
+    dispatchAudio({ type: 'output-failed', reason: 'the audio worklet did not load' });
+    throw error;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+/** Resumes the audio context and any WebRTC audio, and reports autoplay as blocked if the context stays suspended. */
+function startOutput() {
+  const current = ensureGraph();
+  if (!current) return;
+  if (current.context.state !== 'running') {
+    current.context.resume().catch(() => {});
+    setTimeout(() => {
+      if (graph === current && current.context.state !== 'running' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
+    }, AUTOPLAY_CHECK_MS);
+  }
+  playRtcAudio();
+}
+/** Ramps the playout gain to a new value over CROSS_FADE_MS, so mute, volume, and cutover never click. */
+function rampGain(current: AudioGraph, value: number) {
+  if (current.target === value) return;
+  current.target = value;
+  const param = current.gain.gain, now = current.context.currentTime;
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(param.value, now);
+  param.linearRampToValueAtTime(value, now + CROSS_FADE_MS / 1000);
+}
+/** Plays one desktop audio packet from the WebSocket stream through the worklet ring, unless output is silent or WebRTC carries audio. */
+function receiveAudio(message: Extract<Message, { type: 'audio' }>) {
+  audioStats.received++;
+  if (!audible(audio) || isRtcActive() || !playout) return;
+  if (message.format === 'pcm-s16le') {
+    const frames = message.data.byteLength >> 2, view = new DataView(message.data.buffer, message.data.byteOffset, frames * 4);
+    const left = new Float32Array(frames), right = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      left[i] = view.getInt16(i * 4, true) / 32768;
+      right[i] = view.getInt16(i * 4 + 2, true) / 32768;
+    }
+    postPlayout(left, right);
+    return;
+  }
+  if (!opusDecoder || opusDecoder.state === 'closed') opusDecoder = createOpusDecoder();
+  opusDecoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: message.timestamp, data: message.data }));
+}
+function createOpusDecoder(): AudioDecoder {
+  const decoder: AudioDecoder = new AudioDecoder({
+    output(data: AudioData) {
+      try {
+        if (decoder !== opusDecoder) return;
+        const left = new Float32Array(data.numberOfFrames), right = new Float32Array(data.numberOfFrames);
+        data.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
+        if (data.numberOfChannels > 1) data.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
+        else right.set(left);
+        postPlayout(left, right);
+      } finally {
+        data.close();
+      }
+    },
+    error() {
+      if (opusDecoder === decoder) opusDecoder = undefined;
+    },
+  });
+  decoder.configure(OPUS_DECODER);
+  return decoder;
+}
+function postPlayout(left: Float32Array, right: Float32Array) {
+  playout?.port.postMessage({ type: 'frame', left, right }, [left.buffer, right.buffer]);
+  audioStats.posted++;
+}
+/** Empties the playout ring and the Opus decoder when a WebSocket stream ends, so no stale audio carries into the next one. */
+function resetAudioStream() {
+  playout?.port.postMessage({ type: 'flush' });
+  if (opusDecoder && opusDecoder.state !== 'closed') opusDecoder.close();
+  opusDecoder = undefined;
+  micSequence = 0;
+}
+/** Applies a type 10 snapshot from the WebSocket stream or the WebRTC events channel. */
+function receiveAudioState(message: Extract<Message, { type: 'audioState' }>, link: 'ws' | 'rtc') {
+  if (audio.host?.generation !== message.generation) micSequence = 0;
+  const { type, ...snapshot } = message;
+  dispatchAudio({ type: 'host', link, ...snapshot });
+}
+/** Tells the engine which tracks this viewer wants, on the transport that carries the stream. */
+function sendTrackMask(mask: TrackMask) {
+  const host = audio.host;
+  if (!host) return;
+  audioStats.masks.push(mask);
+  try {
+    if (isRtcActive()) {
+      if (eventsChannel?.readyState === 'open') eventsChannel.send(encodeTrackMask(mask, liveEvents?.generation || host.generation) as Uint8Array<ArrayBuffer>);
+    } else if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(encodeTrackMask(mask, host.generation) as Uint8Array<ArrayBuffer>);
+    }
+  } catch (error) {}
+}
+/** The open microphone track for each request, from `getUserMedia` resolving until the reducer stops it. */
+const micTracks = new Map<number, MediaStreamTrack>();
+/** The worklet capture graph and Opus encoder that send the live microphone over the WebSocket stream. */
+type MicCapture = { track: MediaStreamTrack; source?: MediaStreamAudioSourceNode; node?: AudioWorkletNode; encoder?: AudioEncoder; timestamp: number };
+let micCapture: MicCapture | undefined, lastMicTrack: MediaStreamTrack | undefined, micSequence = 0;
+const senderTracks = new WeakMap<RTCRtpSender, MediaStreamTrack | null>();
+function openMic(requestId: number, constraints: MicConstraints) {
+  const devices = (globalThis as any).navigator?.mediaDevices;
+  if (!devices?.getUserMedia) {
+    dispatchAudio({ type: 'mic-error', requestId, reason: 'this browser cannot open a microphone here' });
+    return;
+  }
+  devices.getUserMedia({ audio: constraints, video: false }).then((stream: MediaStream) => {
+    const [track] = stream.getAudioTracks();
+    for (const other of stream.getTracks()) if (other !== track) other.stop();
+    if (!track) {
+      dispatchAudio({ type: 'mic-error', requestId, reason: 'no microphone track' });
+      return;
+    }
+    micTracks.set(requestId, track);
+    lastMicTrack = track;
+    track.addEventListener('ended', () => dispatchAudio({ type: 'mic-ended', requestId }));
+    dispatchAudio({ type: 'mic-opened', requestId });
+    refreshDevices();
+  }, (error: any) => {
+    const denied = error?.name === 'NotAllowedError' || error?.name === 'SecurityError';
+    dispatchAudio(denied ? { type: 'mic-denied', requestId } : { type: 'mic-error', requestId, reason: error?.message || String(error) });
+  });
+}
+function stopMic(requestId: number) {
+  const track = micTracks.get(requestId);
+  micTracks.delete(requestId);
+  if (micCapture && micCapture.track === track) stopCapture();
+  track?.stop();
+  routeMic();
+}
+/** The microphone track the reducer says is reaching the host right now, if any. */
+function sendingTrack(): MediaStreamTrack | null {
+  const mic = audio.mic;
+  return mic.state === 'live' && mic.link === 'attached' ? micTracks.get(mic.requestId) ?? null : null;
+}
+/** Sends the live microphone over the WebSocket worklet capture or the WebRTC sender, including a probe that has not taken over yet. */
+function routeMic() {
+  const track = sendingTrack(), wsTrack = track && !isRtcActive() ? track : null;
+  if (micCapture && micCapture.track !== wsTrack) stopCapture();
+  if (wsTrack && !micCapture) startCapture(wsTrack);
+  syncSender(rtcAudio, track);
+  syncSender(probe?.audio, track);
+}
+function syncSender(transceiver: RTCRtpTransceiver | undefined, track: MediaStreamTrack | null) {
+  const sender = transceiver?.sender;
+  if (!sender || transceiver!.direction !== 'sendrecv' || (senderTracks.get(sender) ?? null) === track) return;
+  senderTracks.set(sender, track);
+  sender.replaceTrack(track).catch(() => {});
+}
+function startCapture(track: MediaStreamTrack) {
+  const current = ensureGraph();
+  if (!current) return;
+  const capture: MicCapture = { track, timestamp: 0 };
+  micCapture = capture;
+  current.ready.then(() => {
+    if (micCapture !== capture) return;
+    try {
+      capture.source = new MediaStreamAudioSourceNode(current.context, { mediaStream: new MediaStream([track]) });
+      capture.node = new AudioWorkletNode(current.context, 'relay-capture', { numberOfInputs: 1, numberOfOutputs: 1 });
+      capture.node.port.onmessage = (e: MessageEvent) => { if (micCapture === capture && e.data?.type === 'mic') sendMic(capture, e.data.samples); };
+      capture.source.connect(capture.node);
+      capture.node.connect(current.context.destination);
+      if (micFormat === 'opus') capture.encoder = createMicEncoder();
+    } catch (error) {
+      if (micCapture === capture) stopCapture();
+    }
+  }, () => {});
+}
+function createMicEncoder(): AudioEncoder | undefined {
+  try {
+    const encoder: AudioEncoder = new AudioEncoder({
+      output(chunk: EncodedAudioChunk) {
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        sendMicPacket(bytes, 'opus');
+      },
+      error() {
+        if (micCapture?.encoder === encoder) micCapture.encoder = undefined;
+      },
+    });
+    encoder.configure(OPUS_ENCODER as AudioEncoderConfig);
+    return encoder;
+  } catch (error) {
+    return undefined;
+  }
+}
+function stopCapture() {
+  const capture = micCapture;
+  micCapture = undefined;
+  if (!capture) return;
+  if (capture.node) capture.node.port.onmessage = null;
+  capture.source?.disconnect();
+  capture.node?.disconnect();
+  if (capture.encoder && capture.encoder.state !== 'closed') capture.encoder.close();
+}
+/** Encodes one 20 ms mono capture frame as Opus, or sends it as PCM16 when this browser cannot encode Opus. */
+function sendMic(capture: MicCapture, samples: Float32Array) {
+  if (!micSending(audio) || isRtcActive()) return;
+  if (!capture.encoder) {
+    const bytes = new Uint8Array(samples.length * 2), view = new DataView(bytes.buffer);
+    for (let i = 0; i < samples.length; i++) view.setInt16(i * 2, Math.round(clamp(samples[i], -1, 1) * 32767), true);
+    sendMicPacket(bytes, 'pcm');
+    return;
+  }
+  const data = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: samples.length, numberOfChannels: 1, timestamp: capture.timestamp, data: samples as Float32Array<ArrayBuffer> });
+  capture.timestamp += Math.round(samples.length * 1e6 / 48000);
+  capture.encoder.encode(data);
+  data.close();
+}
+function sendMicPacket(bytes: Uint8Array, format: 'opus' | 'pcm') {
+  const host = audio.host;
+  if (!host || !micSending(audio) || isRtcActive() || socket?.readyState !== WebSocket.OPEN) return;
+  micSequence = micSequence >= 0xffffffff ? 1 : micSequence + 1;
+  try {
+    socket.send(encodeAudioMic(bytes, host.generation, micSequence, format === 'pcm') as Uint8Array<ArrayBuffer>);
+    audioStats.micSent++;
+  } catch (error) {}
+}
+/** The audio transceiver of the peer connection that carries the stream, and the peer whose track the `<audio>` element plays. */
+let rtcAudio: RTCRtpTransceiver | undefined, rtcAudioPeer: RTCPeerConnection | undefined;
+/** Share of the target volume the `<audio>` element plays at, stepped from 0 to 1 during the cutover cross-fade. */
+let rtcFade = 1;
+function attachRtcAudio(peer: RTCPeerConnection, track: MediaStreamTrack) {
+  rtcAudioPeer = peer;
+  audioElement.srcObject = new MediaStream([track]);
+  renderAudio();
+  playRtcAudio();
+}
+function detachRtcAudio(peer: RTCPeerConnection) {
+  if (rtcAudioPeer !== peer) return;
+  rtcAudioPeer = undefined;
+  audioElement.srcObject = null;
+}
+function playRtcAudio() {
+  if (!audioElement.srcObject || typeof audioElement.play !== 'function') return;
+  audioElement.play().catch((error: any) => {
+    if (error?.name === 'NotAllowedError' && audible(audio)) dispatchAudio({ type: 'autoplay', autoplay: 'blocked' });
+  });
+}
+/** Fades WebRTC audio in over CROSS_FADE_MS while the playout gain fades WebSocket audio out, then empties the ring. */
+function crossFadeToRtc() {
+  rtcFade = 0;
+  renderAudio();
+  for (let step = 1; step <= 3; step++) {
+    setTimeout(() => {
+      rtcFade = step / 3;
+      audioElement.volume = clamp(audio.settings.volume * rtcFade, 0, 1);
+    }, CROSS_FADE_MS * step / 3);
+  }
+  setTimeout(() => { if (isRtcActive()) playout?.port.postMessage({ type: 'flush' }); }, CROSS_FADE_MS * 2);
+}
+audioElement.addEventListener('playing', () => {
+  if (isRtcActive() && audible(audio)) dispatchAudio({ type: 'playout', level: 'playing' });
+});
+audioElement.addEventListener('pause', () => {
+  if (isRtcActive() && audible(audio)) playRtcAudio();
+});
+function setText(element: Element, text: string) {
+  if (element.textContent !== text) element.textContent = text;
+}
+/** Projects the audio model onto the playout gain, the `<audio>` element, the microphone routing, and every audio control. */
+function renderAudio() {
+  const view = audioView(audio), settings = effectiveSettings(audio), volume = audio.settings.volume;
+  if (graph) rampGain(graph, audible(audio) && !isRtcActive() ? volume : 0);
+  audioElement.muted = !(audible(audio) && isRtcActive());
+  audioElement.volume = clamp(volume * rtcFade, 0, 1);
+  audioPill.hidden = view.output.pill === 'none';
+  setText(audioPill, view.output.pill === 'unmute' ? 'Unmute desktop audio' : 'Turn on audio');
+  micPill.hidden = view.mic.pill === 'none';
+  setText(micPill, view.mic.pill === 'retry' ? 'Retry microphone' : 'Allow microphone');
+  micIndicator.hidden = view.mic.indicator === 'none';
+  micIndicator.setAttribute('data-state', view.mic.indicator);
+  setText(micIndicatorLabel, view.mic.indicator === 'muted' ? 'Mic muted' : 'Mic live');
+  const outputDisabled = view.output.controls === 'disabled', micDisabled = view.mic.controls === 'disabled';
+  audioMute.disabled = outputDisabled;
+  audioMute.setAttribute('aria-pressed', String(view.output.muted === 'muted'));
+  setText(audioMute, view.output.muted === 'muted' ? 'Unmute' : 'Mute');
+  audioVolume.disabled = outputDisabled;
+  audioVolume.value = String(Math.round(volume * 100));
+  setText(audioReason, view.output.reason);
+  audioBackground.checked = settings.background === 'continue';
+  setText(micStatus, view.mic.label);
+  setText(micReason, view.mic.reason);
+  micMute.disabled = micDisabled || !micOpen(audio);
+  micMute.setAttribute('aria-pressed', String(view.mic.mute === 'unmute'));
+  setText(micMute, view.mic.mute === 'unmute' ? 'Unmute mic' : 'Mute mic');
+  micBlock.disabled = micDisabled;
+  micBlock.setAttribute('aria-pressed', String(view.mic.block === 'unblock'));
+  setText(micBlock, view.mic.block === 'unblock' ? 'Unblock mic' : 'Block mic');
+  micDevice.disabled = micDisabled;
+  micDevice.value = audio.settings.deviceId;
+  for (const [input, key] of micProcessing) {
+    input.checked = settings[key];
+    input.disabled = micDisabled;
+  }
+  routeMic();
+}
+/** Lists the microphones this browser offers, with labels once a microphone permission was granted. */
+function refreshDevices() {
+  const devices = (globalThis as any).navigator?.mediaDevices;
+  devices?.enumerateDevices?.().then((list: MediaDeviceInfo[]) => {
+    const options = [new Option('Default microphone', '')];
+    list.filter((device) => device.kind === 'audioinput' && device.deviceId && device.deviceId !== 'default')
+      .forEach((device, index) => options.push(new Option(device.label || `Microphone ${index + 1}`, device.deviceId)));
+    micDevice.replaceChildren(...options);
+    micDevice.value = audio.settings.deviceId;
+  }, () => {});
+}
+/** Follows the browser's microphone permission so an allowed page opens the microphone on demand without asking again. */
+function watchMicPermission() {
+  const permissions = (globalThis as any).navigator?.permissions;
+  permissions?.query?.({ name: 'microphone' }).then((status: PermissionStatus) => {
+    const apply = () => dispatchAudio({ type: 'permission', permission: status.state === 'granted' ? 'granted' : status.state === 'denied' ? 'denied' : 'prompt' });
+    apply();
+    status.onchange = apply;
+  }, () => {});
+}
+/** Closes the stream while the tab is hidden, the behavior for a tab with no audio worth keeping. */
+function pauseHidden() {
+  release();
+  epoch++;
+  retireDecoded();
+  if (socket) socket.close();
+  abandonProbe('the page was hidden');
+  endRtc();
+  reset();
+  clearTimeout(retryTimer);
+  resetAudioStream();
+  dispatchAudio({ type: 'link', link: 'closed' });
+  if (reconnectMode === 'automatic') setStatus('Paused while hidden');
+}
+(window as any).__relayAudio = () => ({
+  model: audio, codec: audioCodec ?? 'none', worklet: workletState, context: graph?.context.state ?? 'none', level: playoutLevel,
+  micTrack: lastMicTrack?.readyState ?? 'none', stats: audioStats,
+});
 /** Connects with the transport the link asked for, opening the WebSocket stream at once in auto mode. */
 function connect() {
   if ((transportMode === 'rtc' || transportMode === 'rtc-only') && !fellBackToWs) {
@@ -899,16 +1432,23 @@ function connectWs() {
     socket.close();
   }
   reset();
+  resetAudioStream();
+  dispatchAudio({ type: 'link', link: 'closed' });
   transport = fellBackToWs ? { state: 'rtc-fallback-ws', reason: fellBackToReason } : { state: 'ws-connecting' };
   setStatus('Connecting…');
-  if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) {
+  if (audioCodec === undefined) {
+    audioSupport.then(() => { if (current === epoch) connectWs(); });
+    return;
+  }
+  const withVideo = audio.video.state === 'active' || !streamAudio();
+  if (withVideo && (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window))) {
     setStatus('WebCodecs unavailable in this browser');
     return;
   }
   const sync = access === 'owner';
-  const path = viewOnly ? '/stream?view=1'
-    : takeRequested ? (sync ? '/stream?take=1&clipboard=1' : '/stream?take=1')
-    : sync ? '/stream?clipboard=1' : '/stream';
+  const path = streamPath({
+    view: viewOnly, take: !viewOnly && takeRequested, clipboard: !viewOnly && sync, audio: streamAudio(), video: withVideo ? undefined : false,
+  });
   takeRequested = false;
   const target = socketTarget(new URL(`${location.protocol}//${location.host}`), path, accessToken);
   socket = new WebSocket(target.url, target.protocols);
@@ -924,6 +1464,10 @@ function connectWs() {
       transport = { state: 'ws-live', rtcProbe: canProbeRtc() ? 'idle' : 'unavailable' };
       maybeProbeRtc();
     }
+    if (audio.video.state !== 'active') {
+      setStatus(audioView(audio).status ?? 'Waiting for frame…');
+      return;
+    }
     setStatus('Waiting for frame…');
     deadline = setTimeout(() => {
       if (current === epoch) fail('First frame timed out; reconnecting');
@@ -936,8 +1480,11 @@ function connectWs() {
       const message = parseMessage(e.data);
       if (message.type === 'cursor') { receiveCursor(message); return; }
       if (message.type === 'clipboard') { remoteClipboardChanged(); return; }
+      if (message.type === 'audioState') { receiveAudioState(message, 'ws'); return; }
+      if (message.type === 'audio') { receiveAudio(message); return; }
       if (message.type !== 'frame') throw new Error('Invalid frame header');
       const { generation: gen, sequence: seq, keyframe, width, height, timestamp, data } = message;
+      if (keyframe && audio.video.state === 'resuming') dispatchAudio({ type: 'video-resumed' });
       if (generation && gen < generation) throw new Error('Stale generation');
       if (gen !== generation) {
         reset();
@@ -1011,6 +1558,8 @@ function connectWs() {
   ws.onclose = (e: CloseEvent) => {
     if (current !== epoch) return;
     reset();
+    resetAudioStream();
+    dispatchAudio({ type: 'link', link: 'closed' });
     if (access !== 'owner' && e.code === 1008 && e.reason === 'grant ended') {
       reconnectMode = 'grant-ended';
       setStatus('Viewer link expired or was revoked');
@@ -1020,8 +1569,9 @@ function connectWs() {
     if ((!opened || e.code === CLOSE_TAKEN) && !viewOnly) {
       viewOnly = true;
       applyControl();
+      dispatchAudio({ type: 'input', input: 'viewing' });
     }
-    if (document.hidden) {
+    if (document.hidden && audio.video.state !== 'suspended') {
       setStatus('Paused while hidden');
       return;
     }
@@ -1233,19 +1783,14 @@ document.addEventListener('visibilitychange', () => {
     metricsRequest?.abort();
     metricsRequest = null;
     document.querySelector('#hud')!.textContent = hudText(0, 0, METRICS_UNAVAILABLE);
-    release();
-    epoch++;
-    retireDecoded();
-    if (socket) socket.close();
+    dispatchAudio({ type: 'hidden' });
+    if (audio.video.state !== 'suspended') return;
     abandonProbe('the page was hidden');
-    endRtc();
-    reset();
-    clearTimeout(retryTimer);
-    if (reconnectMode === 'automatic') setStatus('Paused while hidden');
+    setStatus(audioView(audio).status!);
   } else {
     startHud();
-    retry = 0;
-    connect();
+    dispatchAudio({ type: 'visible' });
+    if (audio.video.state === 'resuming') setStatus(audioView(audio).status!);
   }
 });
 function checkAccess(current: number) {
@@ -1331,6 +1876,7 @@ const toolbar = document.querySelector('#toolbar')!,
   panels: Record<string, HTMLElement> = { keys: document.querySelector('#keys-panel')!, connection: document.querySelector('#connection-panel') as HTMLElement };
 panels.scale = document.querySelector('#scale-panel') as HTMLElement;
 panels.clipboard = document.querySelector('#clipboard-panel') as HTMLElement;
+panels.audio = document.querySelector('#audio-panel') as HTMLElement;
 function showPanel(name: string | null, open = panels[name!]?.hidden) {
   for (const [key, panel] of Object.entries(panels)) {
     panel.hidden = !(key === name && open);
@@ -1360,6 +1906,7 @@ function setViewOnly(next: boolean) {
   viewOnly = next;
   takeRequested = !next;
   applyControl();
+  dispatchAudio({ type: 'input', input: next ? 'viewing' : 'controlling' });
   connect();
 }
 function syncStatus() {
@@ -1396,6 +1943,7 @@ const toolbarActions: Record<string, (button: Element) => void> = {
   scale: () => showPanel('scale'),
   clipboard: () => showPanel('clipboard'),
   keys: () => showPanel('keys'),
+  audio: () => showPanel('audio'),
   connection: () => showPanel('connection'),
   screenshot: () => (isRtcActive() && video.videoWidth ? saveRtcScreenshot() : saveScreenshot(canvas)),
   control: () => setViewOnly(!viewOnly),
@@ -1472,6 +2020,7 @@ function replaceAccess(value: string, next: Access) {
   reconnectMode = 'automatic';
   retry = 0;
   applyControl();
+  dispatchAudio({ type: 'input', input: viewOnly ? 'viewing' : 'controlling' });
   connect();
 }
 panels.connection.addEventListener('submit', (e) => {
@@ -1483,11 +2032,33 @@ panels.connection.addEventListener('submit', (e) => {
   }
   replaceAccess(value, 'owner');
 });
+audioMute.addEventListener('click', () => dispatchAudio({ type: 'output', choice: audioView(audio).output.muted === 'muted' ? 'on' : 'muted' }));
+audioVolume.addEventListener('input', () => changeAudioSettings({ volume: Number(audioVolume.value) / 100 }));
+audioBackground.addEventListener('change', () => changeAudioSettings({ background: audioBackground.checked ? 'continue' : 'pause' }));
+micMute.addEventListener('click', () => dispatchAudio({ type: audio.mic.state === 'muted' ? 'mic-unmute' : 'mic-mute' }));
+micBlock.addEventListener('click', () => dispatchAudio({ type: audio.mic.state === 'blocked' && audio.mic.by === 'user' ? 'mic-unblock' : 'mic-block' }));
+micDevice.addEventListener('change', () => changeAudioSettings({ deviceId: micDevice.value }));
+for (const [input, key] of micProcessing) input.addEventListener('change', () => changeAudioSettings({ [key]: input.checked ? 'on' : 'off' } as Partial<AudioSettings>));
+audioPill.addEventListener('click', () => {
+  if (audioView(audio).output.pill === 'unmute') dispatchAudio({ type: 'output', choice: 'on' });
+  focusSurface();
+});
+micPill.addEventListener('click', () => {
+  dispatchAudio({ type: audio.mic.state === 'failed' ? 'mic-retry' : 'mic-allow' });
+  focusSurface();
+});
+for (const name of ['pointerdown', 'keydown']) {
+  window.addEventListener(name, () => { if (audio.autoplay !== 'allowed') dispatchAudio({ type: 'gesture' }); }, true);
+}
+(globalThis as any).navigator?.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
+watchMicPermission();
 if (!document.hidden) startHud();
 applyScale();
 applyMeta();
 applyControl();
 watchDpr();
-connect();
+renderAudio();
+if (audioCodec) connect();
+else audioSupport.then(() => connect());
 
 export { socket, capsLock, connect, reset, setScale, setViewOnly, toggleSharp, watchDpr, toggleMeta, replaceAccess };
