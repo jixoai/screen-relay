@@ -456,6 +456,17 @@ int main() {
     assert(!rtcAdmission(3, 1, 2, 1, 0, false).allowed);
     assert(!connectionPlan(Socket::take, 1, true, false, 0, true, false).open);
 
+    const size_t replacing = rtcOfferSlots(rtcAdmission(2, 2, 1, 1, 7, true));
+    assert(replacing == 0);
+    assert(connectionPlan(Socket::watch, 3 + replacing, false, false, 3 + replacing, false, false).open);
+    assert(connectionPlan(Socket::stream, 3 + replacing, false, false, 3 + replacing, false, false).open);
+    const size_t adding = rtcOfferSlots(rtcAdmission(2, 2, 0, 0, 7, false));
+    assert(adding == 1);
+    assert(!connectionPlan(Socket::watch, 2 + adding, false, false, 2 + adding, true, false).open);
+    assert(connectionPlan(Socket::watch, 2 + adding, false, false, 2 + adding, false, false).open);
+    assert(rtcOfferSlots(rtcAdmission(2, 2, 1, 1, 7, false)) == 0);
+    assert(rtcOfferSlots(rtcAdmission(2, 1, 2, 1, 0, false)) == 0);
+    assert(rtcOfferSlots(rtcAdmission(2, 2, 1, 1, 0, false)) == 1);
   }
   {
     RtcAnswerGate gate;

@@ -115,6 +115,9 @@ RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
                        total <= max_viewers && grants <= max_viewers - 1;
   return {replace, replace};
 }
+size_t rtcOfferSlots(const RtcAdmission& admission) {
+  return admission.allowed && !admission.replace ? 1 : 0;
+}
 RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClosed) {
   if (settled) return hasAnswer ? RtcOfferOutcome::answered : RtcOfferOutcome::failed;
   return sessionClosed ? RtcOfferOutcome::failed : RtcOfferOutcome::waiting;
