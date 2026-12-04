@@ -177,7 +177,7 @@ test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test
 
 AUDIO_TEST_SRCS = src/engine/backends/windows/mix-converter.cpp
-AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/windows/mix-converter.hpp
+AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp src/engine/backends/windows/mix-converter.hpp
 
 build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
 	mkdir -p build

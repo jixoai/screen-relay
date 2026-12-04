@@ -219,15 +219,15 @@ class WasapiLoopback final : public AudioBackend {
         UINT32 frames = 0;
         DWORD flags = 0;
         const HRESULT got = capture_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-        if (got == AUDCLNT_E_DEVICE_INVALIDATED) return reopen();
-        if (FAILED(got)) return fault(got);
+        if (FAILED(got)) return failed(got);
         const std::vector<int16_t>& pcm =
             (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? converter_->silence(frames) : converter_->convert(data, frames);
         if (!pcm.empty() && on_pcm_) on_pcm_(pcm.data(), pcm.size() / 2, captureMicros());
-        capture_->ReleaseBuffer(frames);
+        const HRESULT released = capture_->ReleaseBuffer(frames);
+        if (FAILED(released)) return failed(released);
         next = capture_->GetNextPacketSize(&available);
       }
-      if (next == AUDCLNT_E_DEVICE_INVALIDATED) return reopen();
+      if (FAILED(next)) return failed(next);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "audio: %s; waiting\n", error.what());
       releaseStream();
@@ -245,6 +245,11 @@ class WasapiLoopback final : public AudioBackend {
   Endpoint reopen() {
     releaseStream();
     return Endpoint::opening;
+  }
+
+  /// Reopens at once when the device went away, and otherwise backs off before reopening.
+  Endpoint failed(HRESULT result) {
+    return result == AUDCLNT_E_DEVICE_INVALIDATED ? reopen() : fault(result);
   }
 
   Endpoint fault(HRESULT result) {

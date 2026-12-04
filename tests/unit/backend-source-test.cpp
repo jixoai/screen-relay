@@ -1,4 +1,5 @@
 #include "backends/linux/audio.hpp"
+#include "backends/macos/audio-sink.hpp"
 #include "backends/windows/mix-converter.hpp"
 #include "core/capture.hpp"
 #include "core/wait.hpp"
@@ -586,6 +587,67 @@ static void mixConverterRejectsInvalidFormat() {
   }
   require(threw, "a mix format without channels was accepted");
 }
+
+/// An in-flight audio callback keeps detach on another thread waiting until it returns.
+static void audioSinkWaitsForCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> entered{false}, released{false}, detached{false}, delivered{false};
+  sink.attach([&](const int16_t*, size_t, uint64_t) {
+    entered = true;
+    while (!released.load()) std::this_thread::sleep_for(1ms);
+  }, {});
+  std::thread callback([&] { delivered = sink.deliver(nullptr, 0, 0); });
+  while (!entered.load()) std::this_thread::sleep_for(1ms);
+  std::thread stopper([&] { sink.detach(); detached = true; });
+  std::this_thread::sleep_for(100ms);
+  require(!detached.load(), "detach returned while an audio callback was still running");
+  released = true;
+  callback.join();
+  stopper.join();
+  require(delivered.load(), "an attached sink did not deliver audio");
+  require(detached.load(), "detach did not return after the audio callback finished");
+  require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
+}
+
+/// detach from inside the callback on the same thread returns at once and stops later deliveries.
+static void audioSinkDetachesFromOwnCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> returned{false};
+  sink.attach([&](const int16_t*, size_t, uint64_t) { sink.detach(); returned = true; }, {});
+  std::thread watchdog([&] {
+    for (int waited = 0; waited < 500 && !returned.load(); ++waited) std::this_thread::sleep_for(10ms);
+    if (!returned.load()) {
+      std::fputs("audio sink: detach inside its own callback deadlocked\n", stderr);
+      std::_Exit(1);
+    }
+  });
+  const bool delivered = sink.deliver(nullptr, 0, 0);
+  watchdog.join();
+  require(delivered, "an attached sink did not deliver audio");
+  require(returned.load(), "detach inside the audio callback never returned");
+  require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
+}
+
+/// An in-flight error callback keeps detach on another thread waiting until it returns.
+static void audioSinkWaitsForErrorCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> entered{false}, released{false}, detached{false}, failed{false};
+  sink.attach({}, [&](const std::string&) {
+    entered = true;
+    while (!released.load()) std::this_thread::sleep_for(1ms);
+  });
+  std::thread callback([&] { failed = sink.fail("desktop audio stopped"); });
+  while (!entered.load()) std::this_thread::sleep_for(1ms);
+  std::thread stopper([&] { sink.detach(); detached = true; });
+  std::this_thread::sleep_for(100ms);
+  require(!detached.load(), "detach returned while an audio error callback was still running");
+  released = true;
+  callback.join();
+  stopper.join();
+  require(failed.load(), "an attached sink did not report an audio error");
+  require(detached.load(), "detach did not return after the audio error callback finished");
+  require(!sink.fail("desktop audio stopped"), "a detached sink still reported audio errors");
+}
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -597,10 +659,11 @@ int main() {
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
     watcherExcludesCorkedInternalAndMeterStreams(); watcherRebuildsOnReconnect();
     mixConverterConvertsFormats(); mixConverterRejectsInvalidFormat();
+    audioSinkWaitsForCallback(); audioSinkDetachesFromOwnCallback(); audioSinkWaitsForErrorCallback();
 #ifdef __APPLE__
     zeroCopyRefinementPreservesImage();
 #endif
-    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher and mix converter passed");
+    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher, audio sink and mix converter passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "backend source: %s\n", error.what()); return 1;

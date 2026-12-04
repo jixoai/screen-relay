@@ -1,20 +1,24 @@
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
+#include "backends/macos/audio-sink.hpp"
 #include "backends/macos/audio.hpp"
 #include "backends/macos/display.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace relay {
@@ -39,6 +43,31 @@ std::string errorMessage(NSError* error, const char* action) {
     return "Screen Recording permission is missing. In System Settings > Privacy & Security > Screen & System Audio Recording, enable the app that started relay, then restart it";
   const char* description = error.localizedDescription.UTF8String;
   return std::string(action) + ": " + (description ? description : "unknown error") + " (" + std::to_string(error.code) + ")";
+}
+
+enum class AudioSupport { untried, working, unavailable };
+
+std::atomic<AudioSupport>& audioSupportState() {
+  static std::atomic<AudioSupport> support{AudioSupport::untried};
+  return support;
+}
+
+AudioSupport audioSupport() { return audioSupportState().load(); }
+
+void setAudioSupport(AudioSupport value) { audioSupportState().store(value); }
+
+/// Reports whether desktop audio can be requested now, which is false before macOS 13 and after any audio failure.
+bool audioWanted() {
+  if (@available(macOS 13.0, *)) return audioSupport() != AudioSupport::unavailable;
+  return false;
+}
+
+/// Reports whether a ScreenCaptureKit error belongs to desktop audio, so video is never failed for it.
+bool audioFailure(NSError* error) {
+  if (@available(macOS 13.0, *))
+    return [error.domain isEqualToString:SCStreamErrorDomain] &&
+           (error.code == SCStreamErrorFailedToStartAudioCapture || error.code == SCStreamErrorFailedToStopAudioCapture);
+  return false;
 }
 
 struct ContentResult {
@@ -88,22 +117,24 @@ struct CaptureState {
   std::vector<MacCapture*> sources;
   bool haveFrame = false;
   std::string failure;
-  std::mutex audio_mutex;
-  AudioOutputCallback audio_output;
-  AudioErrorCallback audio_error;
+  AudioSink sink;
+  std::mutex restart_mutex;
+  std::function<void()> audio_restart;
 
   void fail(const std::string& message);
   void failAudio(const std::string& message);
+  void audioStopped(const std::string& message);
   void checkDisplay();
   void frame(CMSampleBufferRef sample);
   void audio(CMSampleBufferRef sample);
   void setAudioSink(AudioOutputCallback output, AudioErrorCallback error);
+  void setAudioRestart(std::function<void()> hook);
   void clearAudioSink();
 };
 
 namespace {
 /** Shares one ScreenCaptureKit display stream across capture consumers. */
-class SharedCapture {
+class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
  public:
   static std::shared_ptr<SharedCapture> shared() {
     static std::mutex mutex;
@@ -121,18 +152,35 @@ class SharedCapture {
 
   SharedCapture() : state(std::make_shared<CaptureState>(findDisplay())) {}
   ~SharedCapture() { stop(); }
+  /// Installs the audio restart hook and starts a stream with desktop audio when it is available.
+  void start() {
+    std::weak_ptr<SharedCapture> weak = weak_from_this();
+    state->setAudioRestart([weak] {
+      if (auto capture = weak.lock())
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ capture->restartWithoutAudio(); });
+    });
+    std::lock_guard<std::recursive_mutex> lock(stream_mutex);
+    startStream(audioWanted());
+  }
+  /// Stops the current stream once any in-flight start or audio restart has finished.
   void stop() {
-    @autoreleasepool {
-      if (timer) { dispatch_source_cancel(timer); timer = nil; }
-      if (started) { started = false; [stream stopCaptureWithCompletionHandler:nil]; }
-    }
+    std::lock_guard<std::recursive_mutex> lock(stream_mutex);
+    stopStream();
   }
   bool failed() const {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
   }
-  const std::string& audioFailure() const { return audio_failure; }
-  void start() {
+  /// Returns the last desktop audio failure message, or an empty string when audio has not failed.
+  std::string audioFailureMessage() const {
+    std::lock_guard<std::mutex> lock(failure_mutex);
+    return audio_failure;
+  }
+  std::shared_ptr<CaptureState> state;
+ private:
+  /// Builds a stream with desktop audio only when requested, retrying once without audio after an audio failure.
+  void startStream(bool audio) {
+    std::lock_guard<std::recursive_mutex> lock(stream_mutex);
     @autoreleasepool {
       auto contentResult = std::make_shared<ContentResult>();
       [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
@@ -162,23 +210,35 @@ class SharedCapture {
       config.queueDepth = 4;
       config.minimumFrameInterval = kCMTimeZero;
       if (@available(macOS 13.0, *)) {
-        config.capturesAudio = YES;
-        config.sampleRate = 48000;
-        config.channelCount = 2;
-        config.excludesCurrentProcessAudio = YES;
+        if (audio) {
+          config.capturesAudio = YES;
+          config.sampleRate = 48000;
+          config.channelCount = 2;
+          config.excludesCurrentProcessAudio = YES;
+        }
       }
       output = [[RelayCaptureOutput alloc] init];
       output->state = state;
       queue = dispatch_queue_create("relay.macos.capture", DISPATCH_QUEUE_SERIAL);
       stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
-      NSError* error = nil;
-      if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error])
-        throw std::runtime_error(errorMessage(error, "Adding screen capture output"));
-      if (@available(macOS 13.0, *)) {
-        audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
-        NSError* audioError = nil;
-        if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
-          audio_failure = errorMessage(audioError, "Adding desktop audio output");
+      NSError* outputError = nil;
+      if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError])
+        throw std::runtime_error(errorMessage(outputError, "Adding screen capture output"));
+      std::string audio_output_error;
+      if (audio) {
+        if (@available(macOS 13.0, *)) {
+          audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
+          NSError* audioError = nil;
+          if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
+            audio_output_error = errorMessage(audioError, "Adding desktop audio output");
+        }
+      }
+      if (!audio_output_error.empty()) {
+        recordAudioFailure(audio_output_error);
+        setAudioSupport(AudioSupport::unavailable);
+        stopStream();
+        startStream(false);
+        return;
       }
       auto result = std::make_shared<StartResult>();
       SCStream* starting = stream;
@@ -197,8 +257,20 @@ class SharedCapture {
         result->abandoned = true;
         throw std::runtime_error("Timed out starting screen capture");
       }
-      if (result->error) throw std::runtime_error(errorMessage(result->error, "Starting screen capture"));
+      NSError* startError = result->error;
+      startLock.unlock();
+      if (startError) {
+        if (audio && audioFailure(startError)) {
+          recordAudioFailure(errorMessage(startError, "Starting desktop audio capture"));
+          setAudioSupport(AudioSupport::unavailable);
+          stopStream();
+          startStream(false);
+          return;
+        }
+        throw std::runtime_error(errorMessage(startError, "Starting screen capture"));
+      }
       started = true;
+      if (audio) setAudioSupport(AudioSupport::working);
       timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
       std::weak_ptr<CaptureState> weak = state;
       dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -206,13 +278,45 @@ class SharedCapture {
       dispatch_resume(timer);
     }
   }
-  std::shared_ptr<CaptureState> state;
- private:
+  /// Releases the current stream, its queues, and its timer.
+  void stopStream() {
+    @autoreleasepool {
+      if (timer) { dispatch_source_cancel(timer); timer = nil; }
+      if (started) { started = false; [stream stopCaptureWithCompletionHandler:nil]; }
+      stream = nil;
+      output = nil;
+      queue = nil;
+      audio_queue = nil;
+    }
+  }
+  /// Replaces the stream with a video-only one on the same CaptureState, failing video only if that restart fails.
+  void restartWithoutAudio() {
+    if (!audioWanted()) return;
+    std::string message;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stream_mutex);
+      setAudioSupport(AudioSupport::unavailable);
+      stopStream();
+      try {
+        startStream(false);
+      } catch (const std::exception& error) {
+        message = error.what();
+      }
+    }
+    if (!message.empty()) state->fail(message);
+  }
+  /// Stores the reason desktop audio is unavailable for later startOutput calls.
+  void recordAudioFailure(const std::string& message) {
+    std::lock_guard<std::mutex> lock(failure_mutex);
+    audio_failure = message;
+  }
   SCStream* stream = nil;
   RelayCaptureOutput* output = nil;
   dispatch_queue_t queue = nil;
   dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
+  std::recursive_mutex stream_mutex;
+  mutable std::mutex failure_mutex;
   std::string audio_failure;
   bool started = false;
 };
@@ -357,7 +461,7 @@ class MacAudio final : public AudioBackend {
   explicit MacAudio(AudioBackendConfig settings) : config(settings) {}
   AudioCapabilities capabilities() const override {
     AudioCapabilities audio;
-    audio.output = config.enable_output;
+    audio.output = config.enable_output && audioSupport() != AudioSupport::unavailable;
     audio.microphone = false;
     audio.mic_demand = false;
     audio.loopback_mix = true;
@@ -366,6 +470,10 @@ class MacAudio final : public AudioBackend {
   }
   bool startOutput(AudioOutputCallback on_pcm, AudioErrorCallback on_error) override {
     if (!config.enable_output) return false;
+    if (audioSupport() == AudioSupport::unavailable) {
+      if (on_error) on_error("Desktop audio capture is unavailable");
+      return false;
+    }
     std::shared_ptr<SharedCapture> capture;
     try {
       capture = SharedCapture::shared();
@@ -373,8 +481,9 @@ class MacAudio final : public AudioBackend {
       if (on_error) on_error(error.what());
       return false;
     }
-    if (!capture->audioFailure().empty()) {
-      if (on_error) on_error(capture->audioFailure());
+    const std::string failure = capture->audioFailureMessage();
+    if (audioSupport() == AudioSupport::unavailable || !failure.empty()) {
+      if (on_error) on_error(failure.empty() ? "Desktop audio capture is unavailable" : failure);
       return false;
     }
     capture->state->setAudioSink(std::move(on_pcm), std::move(on_error));
@@ -406,26 +515,28 @@ void CaptureState::fail(const std::string& message) {
   failAudio(message);
 }
 
-void CaptureState::failAudio(const std::string& message) {
-  AudioErrorCallback report;
+void CaptureState::failAudio(const std::string& message) { sink.fail(message); }
+
+void CaptureState::audioStopped(const std::string& message) {
+  failAudio(message);
+  std::function<void()> restart;
   {
-    std::lock_guard<std::mutex> lock(audio_mutex);
-    report = audio_error;
+    std::lock_guard<std::mutex> lock(restart_mutex);
+    restart = audio_restart;
   }
-  if (report) report(message);
+  if (restart) restart();
 }
 
 void CaptureState::setAudioSink(AudioOutputCallback output, AudioErrorCallback error) {
-  std::lock_guard<std::mutex> lock(audio_mutex);
-  audio_output = std::move(output);
-  audio_error = std::move(error);
+  sink.attach(std::move(output), std::move(error));
 }
 
-void CaptureState::clearAudioSink() {
-  std::lock_guard<std::mutex> lock(audio_mutex);
-  audio_output = nullptr;
-  audio_error = nullptr;
+void CaptureState::setAudioRestart(std::function<void()> hook) {
+  std::lock_guard<std::mutex> lock(restart_mutex);
+  audio_restart = std::move(hook);
 }
+
+void CaptureState::clearAudioSink() { sink.detach(); }
 
 void CaptureState::checkDisplay() {
   try {
@@ -533,14 +644,8 @@ void CaptureState::audio(CMSampleBufferRef sample) {
     pcm[frame * 2] = left;
     pcm[frame * 2 + 1] = channels > 1 ? read(frame, 1) : left;
   }
-  AudioOutputCallback sink;
-  {
-    std::lock_guard<std::mutex> lock(audio_mutex);
-    sink = audio_output;
-  }
-  if (!sink) return;
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  sink(pcm.data(), frames, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
+  sink.deliver(pcm.data(), frames, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
 }
 
 std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<MacCapture>(); }
@@ -576,6 +681,10 @@ std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config)
   (void)stream;
   @autoreleasepool {
     if (auto current = state.lock()) {
+      if (relay::macos::audioFailure(error)) {
+        current->audioStopped(relay::macos::errorMessage(error, "Desktop audio capture stopped"));
+        return;
+      }
       current->checkDisplay();
       current->fail(relay::macos::errorMessage(error, "Screen capture stopped"));
     }
