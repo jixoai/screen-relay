@@ -307,14 +307,17 @@ function fail(message: string) {
   reset();
   if (old && old.readyState < WebSocket.CLOSING) old.close();
 }
-/** Arms the decode deadline for the oldest pending frame, except while video is suspended, when a trailing frame must not end the stream. */
+/**
+ * Arms the decode deadline for the oldest pending frame while video is active. While video is suspended or resuming it
+ * leaves the deadline alone, so a stale frame can neither end the stream nor cancel the resume watchdog.
+ */
 function watchPending(current: number) {
+  if (audio.video.state !== 'active') return;
   clearTimeout(deadline);
-  if (audio.video.state === 'suspended') return;
   const oldest = pending.values().next().value as any;
   if (oldest) {
     deadline = setTimeout(() => {
-      if (current === epoch && audio.video.state !== 'suspended') fail('Decoder timed out; reconnecting');
+      if (current === epoch && audio.video.state === 'active') fail('Decoder timed out; reconnecting');
     }, Math.max(0, oldest.arrived + 5000 - performance.now()));
   }
 }
@@ -938,7 +941,7 @@ const OPUS_DECODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
 const OPUS_ENCODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, opus: { format: 'opus', frameDuration: 20000 } };
 const CROSS_FADE_MS = 15;
 const AUTOPLAY_CHECK_MS = 300;
-const MIC_BUFFER_LIMITS = { opus: 1536, pcm: 16384 } as const;
+const MIC_QUEUE_FRAMES = 6;
 const MIC_ENCODE_QUEUE_LIMIT = 3;
 const VIDEO_RESUME_MS = 5000;
 const audioElement = document.querySelector('#audio') as HTMLAudioElement;
@@ -1326,19 +1329,21 @@ function sendMic(capture: MicCapture, samples: Float32Array) {
   }
 }
 /**
- * Sends one type 9 frame, dropping it once the socket holds more unsent bytes than about 150 to 200 ms of that format,
- * so a slow uplink drops stale microphone audio instead of queueing it.
+ * Sends one type 9 frame, dropping it once the socket holds more than MIC_QUEUE_FRAMES packets of this size unsent
+ * (120 ms of 20 ms frames at any Opus bitrate or as PCM16), so a slow uplink drops stale microphone audio instead of queueing it.
  */
 function sendMicPacket(bytes: Uint8Array, format: 'opus' | 'pcm') {
   const host = audio.host;
   if (!host || !micSending(audio) || isRtcActive() || socket?.readyState !== WebSocket.OPEN) return;
-  if (socket.bufferedAmount > MIC_BUFFER_LIMITS[format]) {
+  const sequence = micSequence >= 0xffffffff ? 1 : micSequence + 1;
+  const packet = encodeAudioMic(bytes, host.generation, sequence, format === 'pcm');
+  if (socket.bufferedAmount > packet.byteLength * MIC_QUEUE_FRAMES) {
     audioStats.micDropped++;
     return;
   }
-  micSequence = micSequence >= 0xffffffff ? 1 : micSequence + 1;
+  micSequence = sequence;
   try {
-    socket.send(encodeAudioMic(bytes, host.generation, micSequence, format === 'pcm') as Uint8Array<ArrayBuffer>);
+    socket.send(packet as Uint8Array<ArrayBuffer>);
     audioStats.micSent++;
   } catch (error) {}
 }

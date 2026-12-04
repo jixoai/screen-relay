@@ -1399,9 +1399,9 @@ function fakeAudio({ opus = true, decodeThrows = false } = {}) {
   }
   class Encoder {
     static async isConfigSupported() { return { supported: opus }; }
-    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encoded = 0; encoders.push(this); }
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encoded = 0; this.chunkBytes = 60; encoders.push(this); }
     configure() { this.state = 'configured'; }
-    encode() { this.encoded++; this.init.output({ byteLength: 60, copyTo(target) { target.fill(1); } }); }
+    encode() { this.encoded++; this.init.output({ byteLength: this.chunkBytes, copyTo(target) { target.fill(1); } }); }
     close() { this.state = 'closed'; }
   }
   class Stream {
@@ -1640,13 +1640,13 @@ test('a resumed video that never delivers its keyframe reconnects', async () => 
   assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
 });
 
-test('microphone frames drop instead of queueing when the WebSocket is backed up', async () => {
+test('PCM microphone frames drop once the WebSocket holds six of them unsent', async () => {
   const { app, ws, frame } = await liveMicViewer({ opus: false });
   assert.equal(ws.url, 'ws://localhost/stream?clipboard=1&audio=pcm');
-  ws.bufferedAmount = 16385;
+  ws.bufferedAmount = 1940 * 6 + 1;
   frame();
   assert.deepEqual(ws.mic, []);
-  ws.bufferedAmount = 16384;
+  ws.bufferedAmount = 1940 * 6;
   frame();
   assert.deepEqual(ws.mic, [1920]);
   assert.equal(audioSnapshot(app).stats.micDropped, 1);
@@ -1666,7 +1666,7 @@ test('microphone frames drop instead of queueing when the Opus encoder falls beh
   assert.equal(audioSnapshot(app).stats.micDropped, 1);
 });
 
-test('a trailing frame after video suspends never arms the decode deadline, and resumed video arms it again', async () => {
+test('a trailing frame after video suspends never arms the decode deadline, and the resume watchdog still runs', async () => {
   const { app } = await audioViewer({ deferDecode: true });
   const ws = app.sockets[0];
   ws.onopen();
@@ -1686,18 +1686,44 @@ test('a trailing frame after video suspends never arms the decode deadline, and 
   app.timersAfter(0);
   assert.equal(app.context.window.nativeStats.decodeerrors, 1);
   assert.equal(ws.events.at(-1), 'close');
-  assert.equal(app.document.querySelector('#status').textContent, 'Decoder timed out; reconnecting');
+  assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
 });
 
-test('Opus microphone frames drop once the WebSocket holds about 200 ms of them', async () => {
+test('a stale frame decoded after the tab returns cannot cancel the resume watchdog', async () => {
+  const { app } = await audioViewer({ deferDecode: true });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.frame(1);
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  assert.deepEqual(audioSnapshot(app).model.video, { state: 'resuming' });
+  app.decodeAll();
+  assert.deepEqual(traced(app, 'draw'), [1]);
+  app.timersAfter(0);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
+});
+
+test('Opus microphone frames drop once the WebSocket holds six of them unsent, at any packet size', async () => {
   const { app, ws, media, frame } = await liveMicViewer();
   const [encoder] = media.encoders;
-  ws.bufferedAmount = 1537;
+  ws.bufferedAmount = 80 * 6 + 1;
   frame();
   assert.equal(encoder.encoded, 1);
   assert.deepEqual(ws.mic, []);
-  ws.bufferedAmount = 1536;
+  ws.bufferedAmount = 80 * 6;
   frame();
   assert.deepEqual(ws.mic, [60]);
-  assert.equal(audioSnapshot(app).stats.micDropped, 1);
+  encoder.chunkBytes = 200;
+  ws.bufferedAmount = 220 * 6 + 1;
+  frame();
+  assert.deepEqual(ws.mic, [60]);
+  ws.bufferedAmount = 220 * 6;
+  frame();
+  assert.deepEqual(ws.mic, [60, 200]);
+  assert.equal(audioSnapshot(app).stats.micDropped, 2);
 });
