@@ -76,13 +76,35 @@ std::string jsonString(const std::string& text) {
   return out + '"';
 }
 Target viewerTarget(const std::string& target) {
-  if (target == "/stream?view=1") return {Socket::watch, false};
-  if (target == "/stream") return {Socket::stream, false};
-  if (target == "/stream?clipboard=1") return {Socket::stream, true};
-  if (target == "/stream?take=1") return {Socket::take, false};
-  if (target == "/stream?take=1&clipboard=1") return {Socket::take, true};
-  if (target == "/control") return {Socket::control, false};
-  return {};
+  if (target == "/control") return {Socket::control, false, AudioFormat::none, true};
+  if (target != "/stream" && target.compare(0, 8, "/stream?") != 0) return {};
+  if (target == "/stream") return {Socket::stream, false, AudioFormat::none, true};
+  const std::string query = target.substr(8);
+  if (query.empty()) return {};
+  Target result{Socket::stream, false, AudioFormat::none, true};
+  bool seen[5] = {};
+  int last = -1;
+  for (size_t pos = 0;;) {
+    const size_t amp = query.find('&', pos);
+    const std::string flag = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+    int index = -1;
+    if (flag == "view=1") index = 0;
+    else if (flag == "take=1") index = 1;
+    else if (flag == "clipboard=1") index = 2;
+    else if (flag == "audio=1") { index = 3; result.audio = AudioFormat::opus; }
+    else if (flag == "audio=pcm") { index = 3; result.audio = AudioFormat::pcm; }
+    else if (flag == "video=0") index = 4;
+    if (index < 0 || index <= last || seen[index]) return {};
+    seen[index] = true;
+    last = index;
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  if ((seen[0] && seen[1]) || (seen[0] && seen[2]) || (seen[4] && !seen[3])) return {};
+  result.socket = seen[0] ? Socket::watch : seen[1] ? Socket::take : Socket::stream;
+  result.clipboard = seen[2];
+  result.video = !seen[4];
+  return result;
 }
 ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwnsInput, bool controlOpen,
                               size_t grantViewerCount, bool grant, bool inputViewerHasGrant) {
@@ -161,5 +183,37 @@ void inputReply(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint
   auto* p = start(out, pre, 21, 5, generation);
   put(p+12, sequence, 4); put(p+16, 1, 4);
   p[20] = uint8_t(status);
+}
+size_t inboundLimit(AudioFormat audio) {
+  return audio == AudioFormat::none ? 36 : max_audio_inbound;
+}
+OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld) {
+  if (planOpen) return OpenOutcome::accept;
+  if (target.socket == Socket::control) return OpenOutcome::busy;
+  if (target.socket == Socket::stream && target.audio != AudioFormat::none && inputHeld) return OpenOutcome::busy;
+  return OpenOutcome::reject;
+}
+bool trackMask(uint8_t byte, TrackMask& out) {
+  const uint8_t known = track_video | track_audio | track_release_input;
+  if (byte & ~known) return false;
+  out.video = (byte & track_video) != 0;
+  out.audio = (byte & track_audio) != 0;
+  out.release_input = (byte & track_release_input) != 0;
+  return true;
+}
+bool audioMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t sequence, AudioFormat format,
+                  const AudioFrame& frame) {
+  if (format == AudioFormat::none || !sequence) return false;
+  const std::vector<uint8_t>& data = format == AudioFormat::pcm ? frame.pcm : frame.opus;
+  if (data.empty() || (format == AudioFormat::pcm && data.size() % 4)) return false;
+  auto* p = start(out, pre, 28 + data.size(), message_audio, generation);
+  put(p+6, format == AudioFormat::pcm ? audio_flag_pcm : 0, 2); put(p+12, sequence, 4);
+  put(p+16, 8 + data.size(), 4); put(p+20, frame.capture_us, 8);
+  std::memcpy(p+28, data.data(), data.size());
+  return true;
+}
+void audioStateMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint8_t flags, uint16_t revision) {
+  auto* p = start(out, pre, 23, message_audio_state, generation);
+  put(p+16, 3, 4); p[20] = flags; put(p+21, revision, 2);
 }
 }  // namespace relay

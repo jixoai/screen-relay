@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio.hpp"
 #include "core/capture.hpp"
 #include "core/clipboard.hpp"
 #include "core/input.hpp"
@@ -24,12 +25,17 @@ bool validText(const std::string& text);
 std::string jsonString(const std::string& text);
 /** The WebSocket a request target opens. */
 enum class Socket : uint8_t { none, watch, stream, take, control };
-/** A request target: the socket it opens, and whether a /stream also wants clipboard notices. */
+/** A request target: the socket it opens, whether a /stream wants clipboard notices, its audio encoding, and whether it starts with video. */
 struct Target {
   Socket socket = Socket::none;
   bool clipboard = false;
+  AudioFormat audio = AudioFormat::none;
+  bool video = true;
 };
-/** Classifies /stream?view=1, /stream, /stream?take=1, /stream?clipboard=1, /stream?take=1&clipboard=1, and /control; any other target opens Socket::none. */
+/**
+ * Parses /control, or /stream with query flags in the order view=1, take=1, clipboard=1, audio=1|pcm, video=0, each at most once.
+ * Rejects view=1 with take=1 or clipboard=1, video=0 without audio, and any other key, value, order, or path as Socket::none.
+ */
 Target viewerTarget(const std::string& target);
 /** What opening a socket does to the sockets already open. */
 struct ConnectionPlan {
@@ -38,6 +44,32 @@ struct ConnectionPlan {
 constexpr size_t max_viewers = 4;
 constexpr uint16_t close_taken = 4001;
 constexpr uint16_t close_busy = 4003;
+constexpr uint8_t message_audio = 8;
+constexpr uint8_t message_mic = 9;
+constexpr uint8_t message_audio_state = 10;
+constexpr uint8_t message_track_mask = 11;
+constexpr uint16_t audio_flag_pcm = 1;
+constexpr uint8_t track_video = 1;
+constexpr uint8_t track_audio = 2;
+constexpr uint8_t track_release_input = 4;
+/** Largest type 9 payload: 40 ms of mono 48 kHz PCM16. */
+constexpr size_t max_mic_bytes = 3840;
+/** Largest inbound message on an audio socket: a header and the largest mic payload. */
+constexpr size_t max_audio_inbound = 20 + max_mic_bytes;
+/** A decoded type 11 track mask. */
+struct TrackMask {
+  bool video = true;
+  bool audio = true;
+  bool release_input = false;
+};
+/** Decodes a type 11 payload byte, returning false when it sets bits other than track_*. */
+bool trackMask(uint8_t byte, TrackMask& out);
+/** Largest inbound message a /stream socket may send: 36 bytes for legacy sockets and max_audio_inbound once it opted into audio. */
+size_t inboundLimit(AudioFormat audio);
+/** What an opening WebSocket does once its connection plan is known. */
+enum class OpenOutcome : uint8_t { accept, busy, reject };
+/** Accepts an open plan; a refused /control, or a refused audio-opted-in plain /stream while input is held, closes with close_busy; anything else refused is rejected. */
+OpenOutcome openOutcome(const Target& target, bool planOpen, bool inputHeld);
 /** Plans a connection without changing the current input owner or any active stream. */
 ConnectionPlan connectionPlan(Socket socket, size_t viewerCount, bool streamOwnsInput, bool controlOpen,
                               size_t grantViewerCount, bool grant, bool inputViewerHasGrant);
@@ -72,4 +104,9 @@ void controlReady(std::vector<uint8_t>& out, size_t pre, uint32_t generation, ui
 /** Tells a controlling /stream viewer that the desktop clipboard changed; it reads the text from /clipboard. */
 void clipboardNotice(std::vector<uint8_t>& out, size_t pre, uint32_t generation);
 void inputReply(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t sequence, InputStatus status);
+/** Type 8: flags bit 0 set for PCM16, then the 8-byte big-endian capture time and the frame bytes in the subscriber's format; false when that encoding is empty. */
+bool audioMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint32_t sequence, AudioFormat format,
+                  const AudioFrame& frame);
+/** Type 10: one byte of audio_state_* flags then the big-endian revision, with sequence 0. */
+void audioStateMessage(std::vector<uint8_t>& out, size_t pre, uint32_t generation, uint8_t flags, uint16_t revision);
 }  // namespace relay

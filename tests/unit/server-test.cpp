@@ -242,17 +242,33 @@ int main() {
     const unsigned char zero[44] = {};
     assert(std::memcmp(first + 256, zero, sizeof(zero)) != 0);
   }
-  const auto target = [](const char* text, Socket socket, bool clipboard) {
+  const auto target = [](const char* text, Socket socket, bool clipboard, AudioFormat audio, bool video) {
     const auto parsed = viewerTarget(text);
-    return parsed.socket == socket && parsed.clipboard == clipboard;
+    return parsed.socket == socket && parsed.clipboard == clipboard && parsed.audio == audio && parsed.video == video;
   };
-  assert(target("/stream?view=1", Socket::watch, false) && target("/stream", Socket::stream, false));
-  assert(target("/stream?clipboard=1", Socket::stream, true) && target("/stream?take=1", Socket::take, false));
-  assert(target("/stream?take=1&clipboard=1", Socket::take, true) && target("/control", Socket::control, false));
+  assert(target("/control", Socket::control, false, AudioFormat::none, true));
+  assert(target("/stream", Socket::stream, false, AudioFormat::none, true));
+  assert(target("/stream?view=1", Socket::watch, false, AudioFormat::none, true));
+  assert(target("/stream?take=1", Socket::take, false, AudioFormat::none, true));
+  assert(target("/stream?clipboard=1", Socket::stream, true, AudioFormat::none, true));
+  assert(target("/stream?take=1&clipboard=1", Socket::take, true, AudioFormat::none, true));
+  assert(target("/stream?audio=1", Socket::stream, false, AudioFormat::opus, true));
+  assert(target("/stream?audio=pcm", Socket::stream, false, AudioFormat::pcm, true));
+  assert(target("/stream?view=1&audio=1", Socket::watch, false, AudioFormat::opus, true));
+  assert(target("/stream?view=1&audio=pcm&video=0", Socket::watch, false, AudioFormat::pcm, false));
+  assert(target("/stream?audio=pcm&video=0", Socket::stream, false, AudioFormat::pcm, false));
+  assert(target("/stream?take=1&clipboard=1&audio=1", Socket::take, true, AudioFormat::opus, true));
+  assert(target("/stream?take=1&audio=1&video=0", Socket::take, false, AudioFormat::opus, false));
+  assert(target("/stream?clipboard=1&audio=pcm", Socket::stream, true, AudioFormat::pcm, true));
   for (const char* text : {"/", "/stream?view=0", "/stream?view=1&x=2", "/control?view=1", "/stream?control=1",
                            "/stream?take=0", "/control?take=1", "/stream?view=1&take=1", "/stream?clipboard=0",
-                           "/stream?view=1&clipboard=1", "/control?clipboard=1", "/stream?clipboard=1&take=1"}) {
-    assert(target(text, Socket::none, false));
+                           "/stream?view=1&clipboard=1", "/control?clipboard=1", "/stream?clipboard=1&take=1",
+                           "/stream?", "/stream?video=0", "/stream?audio=2", "/stream?audio=opus",
+                           "/stream?audio=1&audio=1", "/stream?audio=1&audio=pcm", "/stream?video=0&audio=1",
+                           "/stream?audio=1&take=1", "/stream?audio=1&video=1", "/stream?view=1&view=1",
+                           "/stream?&audio=1", "/stream?audio=1&", "/streams", "/stream/x", "/control?audio=1",
+                           "/stream?Audio=1", "/stream?view=1&take=1&audio=1"}) {
+    assert(viewerTarget(text).socket == Socket::none);
   }
   {
     struct Row { Socket socket; size_t viewerCount; bool owns, control, open, closeStream, closeControl; };
@@ -292,6 +308,26 @@ int main() {
     assert(connectionPlan(Socket::take, max_viewers, true, false, grantLimit, false, true).open);
     assert(connectionPlan(Socket::control, grantLimit, false, false, grantLimit, true, false).open);
   }
+  {
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, true, false) == OpenOutcome::accept);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, true, true) == OpenOutcome::accept);
+    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, false) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, true, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::take, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::take, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::none, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, false) == OpenOutcome::reject);
+    assert(inboundLimit(AudioFormat::none) == 36);
+    assert(inboundLimit(AudioFormat::opus) == max_audio_inbound);
+    assert(inboundLimit(AudioFormat::pcm) == max_audio_inbound);
+  }
   assert(clipboardLength("", length) == HTTP_STATUS_LENGTH_REQUIRED && clipboardLength("x", length) == HTTP_STATUS_BAD_REQUEST);
   assert(!clipboardLength("0", length) && length == 0);
   assert(!clipboardLength("262144", length) && clipboardLength("262145", length) == HTTP_STATUS_REQ_ENTITY_TOO_LARGE);
@@ -307,6 +343,51 @@ int main() {
     clipboardNotice(notice, 1, 9);
     const uint8_t expected[] = {0, 'N', 'S', 'L', '1', 1, 7, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     assert(notice == std::vector<uint8_t>(expected, expected + sizeof(expected)));
+  }
+  {
+    const auto hex = [](const std::vector<uint8_t>& bytes) {
+      static const char digits[] = "0123456789abcdef";
+      std::string text;
+      for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+      return text;
+    };
+    std::vector<uint8_t> audio;
+    AudioFrame frame;
+    frame.capture_us = 0x0001020304050607ULL;
+    frame.opus = {0xaa, 0xbb};
+    assert(audioMessage(audio, 0, 5, 7, AudioFormat::opus, frame));
+    assert(hex(audio) == "4e534c310108000000000005000000070000000a0001020304050607aabb");
+    frame.pcm = {0x01, 0x02, 0x03, 0x04};
+    assert(audioMessage(audio, 0, 5, 7, AudioFormat::pcm, frame));
+    assert(hex(audio) == "4e534c310108000100000005000000070000000c000102030405060701020304");
+    audioStateMessage(audio, 0, 3, 0x2b, 0x0102);
+    assert(hex(audio) == "4e534c31010a00000000000300000000000000032b0102");
+    assert(audioMessage(audio, size_t(LWS_PRE), 5, 7, AudioFormat::opus, frame));
+    assert(audio.size() == size_t(LWS_PRE) + 30);
+    bool zeroPre = true;
+    for (size_t i = 0; i < size_t(LWS_PRE); ++i) zeroPre = zeroPre && audio[i] == 0;
+    assert(zeroPre);
+    assert(hex(std::vector<uint8_t>(audio.begin() + LWS_PRE, audio.end())) ==
+           "4e534c310108000000000005000000070000000a0001020304050607aabb");
+    assert(!audioMessage(audio, 0, 5, 0, AudioFormat::opus, frame));
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::none, frame));
+    AudioFrame empty;
+    empty.capture_us = 1;
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::opus, empty));
+    AudioFrame two;
+    two.capture_us = 1;
+    two.pcm = {0x01, 0x02};
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::pcm, two));
+    for (uint8_t byte = 0; byte < 8; ++byte) {
+      TrackMask mask;
+      assert(trackMask(byte, mask));
+      assert(mask.video == bool(byte & track_video) && mask.audio == bool(byte & track_audio) &&
+             mask.release_input == bool(byte & track_release_input));
+    }
+    TrackMask mask;
+    assert(!trackMask(8, mask) && !trackMask(0xff, mask));
+    TrackMask six;
+    assert(trackMask(6, six) && !six.video && six.audio && six.release_input);
   }
   {
     struct Fake final : ClipboardBackend {
