@@ -196,6 +196,8 @@ class StreamHub {
   void bumpAudioRevisionLocked();
   /** Moves audio between idle and streaming to match the subscribers that want audio, starting or stopping backend output outside the lock. */
   void reconcileAudioOutput();
+  /** Runs resumeVideo with the given timestamp, so a new subscriber waits for its first IDR from the moment it attached. */
+  void resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now);
   bool onFrame(std::shared_ptr<const EncodedFrame> frame);
   void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
   uint32_t nextGenerationLocked();

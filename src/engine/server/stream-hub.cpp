@@ -248,7 +248,7 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
     sub->id = ++next_subscriber_id_;
     subscribers_.push_back(sub);
   }
-  if (tracks.video) resumeVideo(sub);
+  if (tracks.video) resumeVideoAt(sub, sub->attached_us);
   if (tracks.audio != AudioFormat::none) reconcileAudioOutput();
   return sub;
 }
@@ -302,7 +302,9 @@ void StreamHub::suspendVideo(const std::shared_ptr<Subscriber>& sub) {
   applyVideoExit(exit);
 }
 
-void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) {
+void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) { resumeVideoAt(sub, nowUs()); }
+
+void StreamHub::resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now) {
   if (!sub) return;
   bool start_session = false;
   bool request_idr = false;
@@ -316,7 +318,6 @@ void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sub->state != ViewerState::suspended) return;
     if (state_ != HubState::idle && state_ != HubState::streaming) return;
-    const uint64_t now = nowUs();
     const uint64_t prev_driver = active_driver_id_;
     sub->state = ViewerState::awaiting_idr;
     sub->awaiting_idr_since_us = now;
