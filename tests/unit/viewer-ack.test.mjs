@@ -24,7 +24,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   class Socket {
     static OPEN = 1;
     static CLOSING = 2;
-    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; this.masks = []; sockets.push(this); }
+    constructor(url, protocols) { this.url = String(url); this.protocols = [...protocols]; this.readyState = Socket.OPEN; this.events = []; this.inputs = []; this.waits = []; this.masks = []; this.mic = []; sockets.push(this); }
     send(data) {
       const offset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
       const length = data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
@@ -33,6 +33,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
       this.events.push([type, view.getUint32(12)]);
       if (type === 2) { trace.push(['ack', view.getUint32(12)]); this.waits.push(length > 20 ? view.getUint32(20) : 0); }
       if (type === 11) this.masks.push(view.getUint8(20));
+      if (type === 9) this.mic.push(length - 20);
       if (type === 3) {
         const event = view.getUint8(20);
         this.inputs.push(event === 6 ? { event, axis: view.getUint16(22), delta: view.getInt32(24) } : { event, code: view.getUint16(22), modifiers: view.getUint16(34) });
@@ -67,7 +68,8 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     performance: { now: () => now },
     setInterval: (callback) => { const id = nextInterval++; intervals.set(id, callback); return id; },
     clearInterval: (id) => { intervals.delete(id); },
-    setTimeout: (callback) => timers.push(callback), clearTimeout() {}, navigator,
+    setTimeout: (callback) => { const timer = { callback, state: 'pending' }; timers.push(timer); return timer; },
+    clearTimeout: (timer) => { if (timer) timer.state = 'cancelled'; }, navigator,
     requestAnimationFrame(callback) { const id = nextAnimationFrame++; animationFrames.set(id, callback); return id; },
     cancelAnimationFrame(id) { animationFrames.delete(id); },
     fetch, localStorage: storage, ...rtc?.globals, ...audio?.globals,
@@ -95,8 +97,9 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     animationFrames.delete(entry[0]);
     entry[1](now);
   };
-  const timersAfter = (mark) => { for (const callback of timers.splice(mark)) callback(); };
-  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer: (index) => timers.splice(index, 1)[0](), setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  const fire = (timer) => { if (timer.state === 'pending') timer.callback(); };
+  const timersAfter = (mark) => { for (const timer of timers.splice(mark)) fire(timer); };
+  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer: (index) => fire(timers.splice(index, 1)[0]), setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -1365,8 +1368,8 @@ test('falling back from WebRTC waits for the session delete before opening the W
 });
 
 
-function fakeAudio({ opus = true } = {}) {
-  const nodes = [], contexts = [];
+function fakeAudio({ opus = true, decodeThrows = false } = {}) {
+  const nodes = [], contexts = [], decoders = [], encoders = [];
   class Param {
     constructor() { this.value = 0; }
     cancelScheduledValues() {}
@@ -1387,8 +1390,45 @@ function fakeAudio({ opus = true } = {}) {
     connect() {}
     disconnect() {}
   }
-  const codec = { isConfigSupported: async () => ({ supported: opus }) };
-  return { nodes, contexts, globals: { AudioContext: Context, AudioWorkletNode: WorkletNode, AudioDecoder: codec, AudioEncoder: codec, Blob } };
+  class Decoder {
+    static async isConfigSupported() { return { supported: opus }; }
+    constructor(init) { this.init = init; this.state = 'unconfigured'; decoders.push(this); }
+    configure() { this.state = 'configured'; }
+    decode() { if (decodeThrows) throw new Error('decode exploded'); }
+    close() { this.state = 'closed'; }
+  }
+  class Encoder {
+    static async isConfigSupported() { return { supported: opus }; }
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encoded = 0; encoders.push(this); }
+    configure() { this.state = 'configured'; }
+    encode() { this.encoded++; this.init.output({ byteLength: 60, copyTo(target) { target.fill(1); } }); }
+    close() { this.state = 'closed'; }
+  }
+  class Stream {
+    constructor(tracks = []) { this.tracks = tracks; }
+    getAudioTracks() { return this.tracks; }
+    getTracks() { return this.tracks; }
+  }
+  const track = { kind: 'audio', readyState: 'live', stop() { this.readyState = 'ended'; }, addEventListener() {} };
+  return {
+    nodes, contexts, decoders, encoders, track,
+    navigator: { mediaDevices: { getUserMedia: async () => new Stream([track]) } },
+    globals: {
+      AudioContext: Context, AudioWorkletNode: WorkletNode, AudioDecoder: Decoder, AudioEncoder: Encoder, Blob, MediaStream: Stream,
+      AudioData: class { constructor(init) { Object.assign(this, init); } close() {} },
+      EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
+      MediaStreamAudioSourceNode: class { connect() {} disconnect() {} },
+    },
+  };
+}
+
+function audioPacket(app, { generation = 3, sequence = 1, pcm = false, bytes = 8 } = {}) {
+  return runInContext(`(() => {
+    const data = new ArrayBuffer(${28 + bytes}), view = new DataView(data);
+    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 8); view.setUint16(6, ${pcm ? 1 : 0});
+    view.setUint32(8, ${generation}); view.setUint32(12, ${sequence}); view.setUint32(16, ${8 + bytes}); view.setBigUint64(20, 1000n);
+    return data;
+  })()`, app.context);
 }
 
 function audioState(app, bits, generation = 3, revision = 1) {
@@ -1406,10 +1446,25 @@ const MASK = { video: 1, audio: 2, release: 4 };
 
 async function audioViewer(options = {}) {
   const media = fakeAudio(options.media);
-  const app = viewer({ ...options, audio: media });
+  const app = viewer({ ...options, audio: media, navigator: media.navigator });
   await settle();
   await settle();
   return { app, media };
+}
+
+async function liveMicViewer(media) {
+  const { app, media: fake } = await audioViewer({ media });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.mic | AUDIO.demand | AUDIO.background) });
+  await settle();
+  app.document.querySelector('#mic-pill').handlers.click();
+  await settle();
+  await settle();
+  assert.equal(audioSnapshot(app).model.mic.state, 'live');
+  const capture = fake.nodes.find((node) => node.name === 'relay-capture');
+  const frame = () => capture.port.onmessage({ data: { type: 'mic', samples: runInContext('new Float32Array(960)', app.context) } });
+  return { app, media: fake, ws, frame };
 }
 
 test('a tab playing desktop audio suspends video with a type 11 mask on hide and resumes it on return', async () => {
@@ -1528,4 +1583,85 @@ test('WebRTC audio stays muted during the background probe and plays after cutov
   const mask = events.sent.find((bytes) => bytes[5] === 11);
   assert.equal(mask[20], MASK.audio | MASK.release);
   assert.equal(ws.events.filter((event) => event === 'close').length, 1);
+});
+
+test('an audio decode failure fails audio output and leaves video and the socket running', async () => {
+  const { app, media } = await audioViewer({ media: { decodeThrows: true } });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.frame(1);
+  ws.onmessage({ data: audioPacket(app) });
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(media.decoders.length, 1);
+  assert.equal(media.decoders[0].state, 'closed');
+  assert.deepEqual(audioSnapshot(app).model.out, { state: 'failed', reason: 'decode exploded' });
+  assert.equal(app.document.querySelector('#audio-reason').textContent, 'Audio failed: decode exploded');
+  app.frame(2);
+  app.tick(16);
+  assert.deepEqual(traced(app, 'draw'), [1, 2]);
+});
+
+test('suspending video cancels the first-frame deadline and the resumed keyframe clears the resume deadline', async () => {
+  const { app } = await audioViewer();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.timersAfter(0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'Video paused while hidden · audio continues');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  app.frame(1);
+  app.timersAfter(0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.deepEqual(audioSnapshot(app).model.video, { state: 'active' });
+  assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+});
+
+test('a resumed video that never delivers its keyframe reconnects', async () => {
+  const { app } = await audioViewer();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  app.timersAfter(0);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Video did not resume; reconnecting');
+});
+
+test('microphone frames drop instead of queueing when the WebSocket is backed up', async () => {
+  const { app, ws, frame } = await liveMicViewer({ opus: false });
+  assert.equal(ws.url, 'ws://localhost/stream?clipboard=1&audio=pcm');
+  ws.bufferedAmount = 16385;
+  frame();
+  assert.deepEqual(ws.mic, []);
+  ws.bufferedAmount = 16384;
+  frame();
+  assert.deepEqual(ws.mic, [1920]);
+  assert.equal(audioSnapshot(app).stats.micDropped, 1);
+});
+
+test('microphone frames drop instead of queueing when the Opus encoder falls behind', async () => {
+  const { app, ws, media, frame } = await liveMicViewer();
+  const [encoder] = media.encoders;
+  encoder.encodeQueueSize = 3;
+  frame();
+  assert.equal(encoder.encoded, 0);
+  assert.deepEqual(ws.mic, []);
+  encoder.encodeQueueSize = 2;
+  frame();
+  assert.equal(encoder.encoded, 1);
+  assert.deepEqual(ws.mic, [60]);
+  assert.equal(audioSnapshot(app).stats.micDropped, 1);
 });

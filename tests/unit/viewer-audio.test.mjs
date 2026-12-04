@@ -136,7 +136,7 @@ describe('audio reducer', () => {
 
   test('opens the microphone when a remote app demands it with permission granted', () => {
     const { model, effects } = reduceAudio(start({ permission: 'granted' }), host({ micDemanded: true }));
-    assert.deepEqual(model.mic, { state: 'opening', requestId: 1 });
+    assert.deepEqual(model.mic, { state: 'opening', requestId: 1, then: 'live' });
     assert.equal(model.nextRequestId, 2);
     assert.deepEqual(effects, [{ type: 'start-output' }, { type: 'open-mic', requestId: 1, constraints: BASE_CONSTRAINTS }]);
     assert.deepEqual(audioView(model).mic, {
@@ -150,7 +150,7 @@ describe('audio reducer', () => {
     assert.equal(audioView(asked.model).mic.pill, 'allow');
     assert.equal(audioView(asked.model).mic.reason, 'A remote app wants your microphone');
     const allowed = reduceAudio(asked.model, { type: 'mic-allow' });
-    assert.deepEqual(allowed.model.mic, { state: 'opening', requestId: 1 });
+    assert.deepEqual(allowed.model.mic, { state: 'opening', requestId: 1, then: 'live' });
     assert.deepEqual(allowed.effects, [{ type: 'open-mic', requestId: 1, constraints: BASE_CONSTRAINTS }]);
   });
 
@@ -171,7 +171,7 @@ describe('audio reducer', () => {
     assert.equal(audioView(failed).mic.reason, 'no device');
     assert.equal(audioView(failed).mic.pill, 'retry');
     const retried = reduceAudio(failed, { type: 'mic-retry' });
-    assert.deepEqual(retried.model.mic, { state: 'opening', requestId: 2 });
+    assert.deepEqual(retried.model.mic, { state: 'opening', requestId: 2, then: 'live' });
     assert.deepEqual(retried.effects, [{ type: 'open-mic', requestId: 2, constraints: BASE_CONSTRAINTS }]);
   });
 
@@ -226,7 +226,7 @@ describe('audio reducer', () => {
     assert.equal(audioView(model).mic.reason, '');
     assert.equal(audioView(model).mic.block, 'unblock');
     const { model: reopened, effects: reopenEffects } = reduceAudio(model, { type: 'mic-unblock' });
-    assert.deepEqual(reopened.mic, { state: 'opening', requestId: 2 });
+    assert.deepEqual(reopened.mic, { state: 'opening', requestId: 2, then: 'live' });
     assert.deepEqual(reopenEffects, [{ type: 'open-mic', requestId: 2, constraints: BASE_CONSTRAINTS }]);
     const idleBlock = reduceAudio(play(start(), host()), { type: 'mic-block' });
     assert.deepEqual(idleBlock.model.mic, { state: 'blocked', by: 'user' });
@@ -363,13 +363,73 @@ describe('audio reducer', () => {
       { type: 'stop-mic', requestId: 1 },
       { type: 'open-mic', requestId: 2, constraints: { ...BASE_CONSTRAINTS, deviceId: { exact: 'mic-2' } } },
     ]);
-    assert.deepEqual(model.mic, { state: 'opening', requestId: 2 });
+    assert.deepEqual(model.mic, { state: 'opening', requestId: 2, then: 'live' });
     assert.equal(model.nextRequestId, 3);
     const loud = reduceAudio(model, { type: 'settings', settings: { volume: 4 } });
     assert.equal(loud.model.settings.volume, 1);
     assert.deepEqual(loud.effects, []);
     const quiet = reduceAudio(model, { type: 'settings', settings: { volume: -2 } });
     assert.equal(quiet.model.settings.volume, 0);
+  });
+
+  test('keeps a muted microphone muted when its settings change', () => {
+    const muted = play(liveMic(), { type: 'mic-mute' });
+    const { model, effects } = reduceAudio(muted, { type: 'settings', settings: { deviceId: 'mic-2' } });
+    assert.deepEqual(effects, [
+      { type: 'stop-mic', requestId: 1 },
+      { type: 'open-mic', requestId: 2, constraints: { ...BASE_CONSTRAINTS, deviceId: { exact: 'mic-2' } } },
+    ]);
+    assert.deepEqual(model.mic, { state: 'opening', requestId: 2, then: 'muted' });
+    assert.equal(micSending(model), false);
+    const opened = reduceAudio(model, { type: 'mic-opened', requestId: 2 });
+    assert.deepEqual(opened.model.mic, { state: 'muted', requestId: 2, link: 'attached' });
+    assert.equal(micSending(opened.model), false);
+    const unmuted = reduceAudio(opened.model, { type: 'mic-unmute' });
+    assert.deepEqual(unmuted.model.mic, { state: 'live', requestId: 2, link: 'attached' });
+    assert.equal(micSending(unmuted.model), true);
+  });
+
+  test('stops the microphone when control is lost inside the fallback grace window', () => {
+    const { model, effects } = reduceAudio(graceMic(), { type: 'input', input: 'viewing' });
+    assert.deepEqual(effects, [{ type: 'stop-mic', requestId: 1 }]);
+    assert.deepEqual(model.mic, { state: 'unavailable', reason: 'connecting' });
+  });
+
+  test('releases the input lease when a hidden microphone stops', () => {
+    const hidden = play(liveMic(), { type: 'hidden' });
+    assert.deepEqual(hidden.video, { state: 'suspended', input: 'kept' });
+    const { model, effects } = reduceAudio(hidden, host({ micDemanded: false }));
+    assert.deepEqual(model.mic, { state: 'idle' });
+    assert.deepEqual(model.video, { state: 'suspended', input: 'released' });
+    assert.deepEqual(effects, [
+      { type: 'stop-mic', requestId: 1 },
+      { type: 'track-mask', mask: { video: false, audio: true, releaseInput: true } },
+    ]);
+  });
+
+  test('releases the input lease when a hidden microphone is blocked', () => {
+    const hidden = play(liveMic(), { type: 'hidden' });
+    const { model, effects } = reduceAudio(hidden, { type: 'mic-block' });
+    assert.deepEqual(model.mic, { state: 'blocked', by: 'user' });
+    assert.deepEqual(model.video, { state: 'suspended', input: 'released' });
+    assert.deepEqual(effects, [
+      { type: 'stop-mic', requestId: 1 },
+      { type: 'track-mask', mask: { video: false, audio: true, releaseInput: true } },
+    ]);
+  });
+
+  test('records a granted permission from a successful getUserMedia', () => {
+    const asked = reduceAudio(start(), host({ micDemanded: true })).model;
+    assert.deepEqual(asked.mic, { state: 'permission-needed' });
+    const allowed = reduceAudio(asked, { type: 'mic-allow' });
+    assert.deepEqual(allowed.model.mic, { state: 'opening', requestId: 1, then: 'live' });
+    const opened = reduceAudio(allowed.model, { type: 'mic-opened', requestId: 1 });
+    assert.equal(opened.model.permission, 'granted');
+    const quiet = reduceAudio(opened.model, host({ micDemanded: false }));
+    assert.deepEqual(quiet.model.mic, { state: 'idle' });
+    const demanded = reduceAudio(quiet.model, host({ micDemanded: true }));
+    assert.deepEqual(demanded.model.mic, { state: 'opening', requestId: 2, then: 'live' });
+    assert.deepEqual(demanded.effects, [{ type: 'open-mic', requestId: 2, constraints: BASE_CONSTRAINTS }]);
   });
 
   test('never mutates the model it is given', () => {

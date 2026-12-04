@@ -536,7 +536,7 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
   let message: Message;
   try { message = parseMessage(data); } catch (error) { return; }
   if (message.type === 'audioState') {
-    if (events.live) receiveAudioState(message, 'rtc');
+    if (events.live) receiveAudioMessage(message, 'rtc');
     else events.audioState = message;
     return;
   }
@@ -842,7 +842,7 @@ function tryCutOver(attempt: RtcProbeSession) {
   video.hidden = false;
   canvas.hidden = true;
   transport = { state: 'rtc-live', fallback: true };
-  if (events.audioState) receiveAudioState(events.audioState, 'rtc');
+  if (events.audioState) receiveAudioMessage(events.audioState, 'rtc');
   else dispatchAudio({ type: 'link', link: 'rtc' });
   crossFadeToRtc();
   countPresentedFrames();
@@ -941,6 +941,12 @@ const OPUS_ENCODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, op
 const CROSS_FADE_MS = 15;
 /** How long a new audio context may stay suspended before the viewer treats autoplay as blocked, in ms. */
 const AUTOPLAY_CHECK_MS = 300;
+/** Most bytes the WebSocket may hold unsent before new microphone frames are dropped, about 80 to 160 ms of microphone audio. */
+const MIC_BUFFER_LIMIT = 16384;
+/** Most 20 ms microphone frames the Opus encoder may hold before new ones are dropped. */
+const MIC_ENCODE_QUEUE_LIMIT = 3;
+/** How long a resumed video may take to deliver its keyframe before the viewer reconnects, in ms. */
+const VIDEO_RESUME_MS = 5000;
 const audioElement = document.querySelector('#audio') as HTMLAudioElement;
 const audioPill = document.querySelector('#audio-pill') as HTMLButtonElement, micPill = document.querySelector('#mic-pill') as HTMLButtonElement;
 const micIndicator = document.querySelector('#mic-indicator') as HTMLElement, micIndicatorLabel = document.querySelector('#mic-indicator-label') as HTMLElement;
@@ -954,7 +960,7 @@ const micProcessing = [
   [document.querySelector('#mic-ns') as HTMLInputElement, 'noiseSuppression'],
   [document.querySelector('#mic-agc') as HTMLInputElement, 'autoGainControl'],
 ] as const;
-const audioStats = { received: 0, posted: 0, micSent: 0, masks: [] as TrackMask[] };
+const audioStats = { received: 0, posted: 0, micSent: 0, micDropped: 0, masks: [] as TrackMask[] };
 /** Which desktop audio format the stream asks for; unknown until WebCodecs answers, and `none` without an audio worklet. */
 let audioCodec: Codec | undefined = typeof AudioContext === 'function' && typeof AudioWorkletNode === 'function' ? undefined : 'none';
 /** How microphone audio travels over the WebSocket stream: Opus when WebCodecs can encode it, PCM16 otherwise. */
@@ -1099,6 +1105,25 @@ function rampGain(current: AudioGraph, value: number) {
   param.setValueAtTime(param.value, now);
   param.linearRampToValueAtTime(value, now + CROSS_FADE_MS / 1000);
 }
+/** Handles one audio message from either transport, so an audio failure fails audio output and never reaches the video path. */
+function receiveAudioMessage(message: Extract<Message, { type: 'audio' | 'audioState' }>, link: 'ws' | 'rtc') {
+  try {
+    if (message.type === 'audioState') receiveAudioState(message, link);
+    else receiveAudio(message);
+  } catch (error: any) {
+    failAudio(error?.message || String(error));
+  }
+}
+/** Closes the Opus decoder, empties the playout ring, and reports the output failure to the reducer without touching video or the socket. */
+function failAudio(reason: string) {
+  try {
+    const decoder = opusDecoder;
+    opusDecoder = undefined;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    playout?.port.postMessage({ type: 'flush' });
+    dispatchAudio({ type: 'output-failed', reason });
+  } catch (error) {}
+}
 /** Plays one desktop audio packet from the WebSocket stream through the worklet ring, unless output is silent or WebRTC carries audio. */
 function receiveAudio(message: Extract<Message, { type: 'audio' }>) {
   audioStats.received++;
@@ -1130,8 +1155,8 @@ function createOpusDecoder(): AudioDecoder {
         data.close();
       }
     },
-    error() {
-      if (opusDecoder === decoder) opusDecoder = undefined;
+    error(error: DOMException) {
+      if (opusDecoder === decoder) failAudio(error?.message || 'the Opus decoder failed');
     },
   });
   decoder.configure(OPUS_DECODER);
@@ -1164,8 +1189,18 @@ function sendTrackMask(mask: TrackMask) {
       if (eventsChannel?.readyState === 'open') eventsChannel.send(encodeTrackMask(mask, liveEvents?.generation || host.generation) as Uint8Array<ArrayBuffer>);
     } else if (socket?.readyState === WebSocket.OPEN) {
       socket.send(encodeTrackMask(mask, host.generation) as Uint8Array<ArrayBuffer>);
+      watchVideoResume(mask);
     }
   } catch (error) {}
+}
+/** Stops the first-frame and decode deadlines while video is suspended, and gives resumed video VIDEO_RESUME_MS to deliver its keyframe. */
+function watchVideoResume(mask: TrackMask) {
+  clearTimeout(deadline);
+  if (!mask.video) return;
+  const owner = epoch;
+  deadline = setTimeout(() => {
+    if (owner === epoch && audio.video.state === 'resuming') fail('Video did not resume; reconnecting');
+  }, VIDEO_RESUME_MS);
 }
 /** The open microphone track for each request, from `getUserMedia` resolving until the reducer stops it. */
 const micTracks = new Map<number, MediaStreamTrack>();
@@ -1179,7 +1214,14 @@ function openMic(requestId: number, constraints: MicConstraints) {
     dispatchAudio({ type: 'mic-error', requestId, reason: 'this browser cannot open a microphone here' });
     return;
   }
-  devices.getUserMedia({ audio: constraints, video: false }).then((stream: MediaStream) => {
+  let request: Promise<MediaStream>;
+  try {
+    request = devices.getUserMedia({ audio: constraints, video: false });
+  } catch (error: any) {
+    dispatchAudio({ type: 'mic-error', requestId, reason: error?.message || String(error) });
+    return;
+  }
+  request.then((stream: MediaStream) => {
     const [track] = stream.getAudioTracks();
     for (const other of stream.getTracks()) if (other !== track) other.stop();
     if (!track) {
@@ -1271,20 +1313,35 @@ function stopCapture() {
 /** Encodes one 20 ms mono capture frame as Opus, or sends it as PCM16 when this browser cannot encode Opus. */
 function sendMic(capture: MicCapture, samples: Float32Array) {
   if (!micSending(audio) || isRtcActive()) return;
-  if (!capture.encoder) {
+  const encoder = capture.encoder;
+  if (!encoder) {
     const bytes = new Uint8Array(samples.length * 2), view = new DataView(bytes.buffer);
     for (let i = 0; i < samples.length; i++) view.setInt16(i * 2, Math.round(clamp(samples[i], -1, 1) * 32767), true);
     sendMicPacket(bytes, 'pcm');
     return;
   }
-  const data = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: samples.length, numberOfChannels: 1, timestamp: capture.timestamp, data: samples as Float32Array<ArrayBuffer> });
-  capture.timestamp += Math.round(samples.length * 1e6 / 48000);
-  capture.encoder.encode(data);
-  data.close();
+  if (encoder.encodeQueueSize >= MIC_ENCODE_QUEUE_LIMIT) {
+    audioStats.micDropped++;
+    return;
+  }
+  try {
+    const data = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: samples.length, numberOfChannels: 1, timestamp: capture.timestamp, data: samples as Float32Array<ArrayBuffer> });
+    capture.timestamp += Math.round(samples.length * 1e6 / 48000);
+    encoder.encode(data);
+    data.close();
+  } catch (error) {
+    capture.encoder = undefined;
+    if (encoder.state !== 'closed') encoder.close();
+  }
 }
+/** Sends one type 9 frame, dropping it when the socket already holds MIC_BUFFER_LIMIT unsent bytes so a slow uplink never queues stale audio. */
 function sendMicPacket(bytes: Uint8Array, format: 'opus' | 'pcm') {
   const host = audio.host;
   if (!host || !micSending(audio) || isRtcActive() || socket?.readyState !== WebSocket.OPEN) return;
+  if (socket.bufferedAmount > MIC_BUFFER_LIMIT) {
+    audioStats.micDropped++;
+    return;
+  }
   micSequence = micSequence >= 0xffffffff ? 1 : micSequence + 1;
   try {
     socket.send(encodeAudioMic(bytes, host.generation, micSequence, format === 'pcm') as Uint8Array<ArrayBuffer>);
@@ -1480,8 +1537,7 @@ function connectWs() {
       const message = parseMessage(e.data);
       if (message.type === 'cursor') { receiveCursor(message); return; }
       if (message.type === 'clipboard') { remoteClipboardChanged(); return; }
-      if (message.type === 'audioState') { receiveAudioState(message, 'ws'); return; }
-      if (message.type === 'audio') { receiveAudio(message); return; }
+      if (message.type === 'audioState' || message.type === 'audio') { receiveAudioMessage(message, 'ws'); return; }
       if (message.type !== 'frame') throw new Error('Invalid frame header');
       const { generation: gen, sequence: seq, keyframe, width, height, timestamp, data } = message;
       if (keyframe && audio.video.state === 'resuming') dispatchAudio({ type: 'video-resumed' });
@@ -1785,6 +1841,7 @@ document.addEventListener('visibilitychange', () => {
     document.querySelector('#hud')!.textContent = hudText(0, 0, METRICS_UNAVAILABLE);
     dispatchAudio({ type: 'hidden' });
     if (audio.video.state !== 'suspended') return;
+    clearTimeout(deadline);
     abandonProbe('the page was hidden');
     setStatus(audioView(audio).status!);
   } else {
