@@ -7,7 +7,6 @@ import {
   type AudioEffect, type AudioEvent, type AudioModel, type AudioSettings, type Codec, type MicConstraints, type TrackMask,
 } from './audio-state.js';
 
-/** The `AudioWorkletGlobalScope` module source, inlined by `build.mjs` because the engine serves only the page and `viewer.js`. */
 declare const __RELAY_AUDIO_WORKLET__: string;
 
 const keys = HID_KEYS;
@@ -308,12 +307,14 @@ function fail(message: string) {
   reset();
   if (old && old.readyState < WebSocket.CLOSING) old.close();
 }
+/** Arms the decode deadline for the oldest pending frame, except while video is suspended, when a trailing frame must not end the stream. */
 function watchPending(current: number) {
   clearTimeout(deadline);
+  if (audio.video.state === 'suspended') return;
   const oldest = pending.values().next().value as any;
   if (oldest) {
     deadline = setTimeout(() => {
-      if (current === epoch) fail('Decoder timed out; reconnecting');
+      if (current === epoch && audio.video.state !== 'suspended') fail('Decoder timed out; reconnecting');
     }, Math.max(0, oldest.arrived + 5000 - performance.now()));
   }
 }
@@ -933,19 +934,12 @@ async function rtcStatsSnapshot() {
   return result;
 }
 (window as any).__relayRtcStats = rtcStatsSnapshot;
-/** WebCodecs configuration for the engine's 48 kHz stereo Opus desktop audio, as raw packets without a description. */
 const OPUS_DECODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
-/** WebCodecs configuration for 20 ms mono Opus microphone packets. */
 const OPUS_ENCODER = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, opus: { format: 'opus', frameDuration: 20000 } };
-/** How long WebSocket playout and WebRTC audio cross-fade at cutover, and how long volume changes ramp, in ms. */
 const CROSS_FADE_MS = 15;
-/** How long a new audio context may stay suspended before the viewer treats autoplay as blocked, in ms. */
 const AUTOPLAY_CHECK_MS = 300;
-/** Most bytes the WebSocket may hold unsent before new microphone frames are dropped, about 80 to 160 ms of microphone audio. */
-const MIC_BUFFER_LIMIT = 16384;
-/** Most 20 ms microphone frames the Opus encoder may hold before new ones are dropped. */
+const MIC_BUFFER_LIMITS = { opus: 1536, pcm: 16384 } as const;
 const MIC_ENCODE_QUEUE_LIMIT = 3;
-/** How long a resumed video may take to deliver its keyframe before the viewer reconnects, in ms. */
 const VIDEO_RESUME_MS = 5000;
 const audioElement = document.querySelector('#audio') as HTMLAudioElement;
 const audioPill = document.querySelector('#audio-pill') as HTMLButtonElement, micPill = document.querySelector('#mic-pill') as HTMLButtonElement;
@@ -961,9 +955,7 @@ const micProcessing = [
   [document.querySelector('#mic-agc') as HTMLInputElement, 'autoGainControl'],
 ] as const;
 const audioStats = { received: 0, posted: 0, micSent: 0, micDropped: 0, masks: [] as TrackMask[] };
-/** Which desktop audio format the stream asks for; unknown until WebCodecs answers, and `none` without an audio worklet. */
 let audioCodec: Codec | undefined = typeof AudioContext === 'function' && typeof AudioWorkletNode === 'function' ? undefined : 'none';
-/** How microphone audio travels over the WebSocket stream: Opus when WebCodecs can encode it, PCM16 otherwise. */
 let micFormat: 'opus' | 'pcm' = 'pcm';
 const audioSupport: Promise<Codec> = audioCodec ? Promise.resolve(audioCodec) : probeAudio();
 let audio: AudioModel = newAudioModel();
@@ -1031,7 +1023,7 @@ function runAudioEffect(effect: AudioEffect) {
     case 'reconnect': retry = 0; connect(); return;
   }
 }
-function changeAudioSettings(settings: Partial<Omit<AudioSettings, 'output'>>) {
+function changeAudioSettings(settings: Partial<Omit<AudioSettings, 'output' | 'mic'>>) {
   dispatchAudio({ type: 'settings', settings });
   storeAudioSettings(audio.settings);
 }
@@ -1202,7 +1194,6 @@ function watchVideoResume(mask: TrackMask) {
     if (owner === epoch && audio.video.state === 'resuming') fail('Video did not resume; reconnecting');
   }, VIDEO_RESUME_MS);
 }
-/** The open microphone track for each request, from `getUserMedia` resolving until the reducer stops it. */
 const micTracks = new Map<number, MediaStreamTrack>();
 /** The worklet capture graph and Opus encoder that send the live microphone over the WebSocket stream. */
 type MicCapture = { track: MediaStreamTrack; source?: MediaStreamAudioSourceNode; node?: AudioWorkletNode; encoder?: AudioEncoder; timestamp: number };
@@ -1334,11 +1325,14 @@ function sendMic(capture: MicCapture, samples: Float32Array) {
     if (encoder.state !== 'closed') encoder.close();
   }
 }
-/** Sends one type 9 frame, dropping it when the socket already holds MIC_BUFFER_LIMIT unsent bytes so a slow uplink never queues stale audio. */
+/**
+ * Sends one type 9 frame, dropping it once the socket holds more unsent bytes than about 150 to 200 ms of that format,
+ * so a slow uplink drops stale microphone audio instead of queueing it.
+ */
 function sendMicPacket(bytes: Uint8Array, format: 'opus' | 'pcm') {
   const host = audio.host;
   if (!host || !micSending(audio) || isRtcActive() || socket?.readyState !== WebSocket.OPEN) return;
-  if (socket.bufferedAmount > MIC_BUFFER_LIMIT) {
+  if (socket.bufferedAmount > MIC_BUFFER_LIMITS[format]) {
     audioStats.micDropped++;
     return;
   }
@@ -1348,9 +1342,7 @@ function sendMicPacket(bytes: Uint8Array, format: 'opus' | 'pcm') {
     audioStats.micSent++;
   } catch (error) {}
 }
-/** The audio transceiver of the peer connection that carries the stream, and the peer whose track the `<audio>` element plays. */
 let rtcAudio: RTCRtpTransceiver | undefined, rtcAudioPeer: RTCPeerConnection | undefined;
-/** Share of the target volume the `<audio>` element plays at, stepped from 0 to 1 during the cutover cross-fade. */
 let rtcFade = 1;
 function attachRtcAudio(peer: RTCPeerConnection, track: MediaStreamTrack) {
   rtcAudioPeer = peer;
@@ -2095,7 +2087,7 @@ audioBackground.addEventListener('change', () => changeAudioSettings({ backgroun
 micMute.addEventListener('click', () => dispatchAudio({ type: audio.mic.state === 'muted' ? 'mic-unmute' : 'mic-mute' }));
 micBlock.addEventListener('click', () => dispatchAudio({ type: audio.mic.state === 'blocked' && audio.mic.by === 'user' ? 'mic-unblock' : 'mic-block' }));
 micDevice.addEventListener('change', () => changeAudioSettings({ deviceId: micDevice.value }));
-for (const [input, key] of micProcessing) input.addEventListener('change', () => changeAudioSettings({ [key]: input.checked ? 'on' : 'off' } as Partial<AudioSettings>));
+for (const [input, key] of micProcessing) input.addEventListener('change', () => changeAudioSettings({ [key]: input.checked ? 'on' : 'off' } as Partial<Omit<AudioSettings, 'output' | 'mic'>>));
 audioPill.addEventListener('click', () => {
   if (audioView(audio).output.pill === 'unmute') dispatchAudio({ type: 'output', choice: 'on' });
   focusSurface();

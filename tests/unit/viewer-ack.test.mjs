@@ -1665,3 +1665,39 @@ test('microphone frames drop instead of queueing when the Opus encoder falls beh
   assert.deepEqual(ws.mic, [60]);
   assert.equal(audioSnapshot(app).stats.micDropped, 1);
 });
+
+test('a trailing frame after video suspends never arms the decode deadline, and resumed video arms it again', async () => {
+  const { app } = await audioViewer({ deferDecode: true });
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background) });
+  await settle();
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  app.frame(1);
+  assert.equal(app.context.window.nativeStats.outstanding, 1);
+  app.timersAfter(0);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(ws.events.includes('close'), false);
+  assert.equal(app.document.querySelector('#status').textContent, 'Video paused while hidden · audio continues');
+  app.document.hidden = false;
+  app.listeners.visibilitychange();
+  app.frame(2);
+  app.timersAfter(0);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+  assert.equal(ws.events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#status').textContent, 'Decoder timed out; reconnecting');
+});
+
+test('Opus microphone frames drop once the WebSocket holds about 200 ms of them', async () => {
+  const { app, ws, media, frame } = await liveMicViewer();
+  const [encoder] = media.encoders;
+  ws.bufferedAmount = 1537;
+  frame();
+  assert.equal(encoder.encoded, 1);
+  assert.deepEqual(ws.mic, []);
+  ws.bufferedAmount = 1536;
+  frame();
+  assert.deepEqual(ws.mic, [60]);
+  assert.equal(audioSnapshot(app).stats.micDropped, 1);
+});

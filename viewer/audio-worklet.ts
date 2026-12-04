@@ -5,11 +5,8 @@ declare class AudioWorkletProcessor {
   constructor(options?: any);
 }
 
-/** Buffered playout in milliseconds that playback starts from. */
 export const PLAYOUT_TARGET_MS = 60;
-/** Buffered playout in milliseconds above which the oldest frames are dropped. */
 export const PLAYOUT_CAP_MS = 150;
-/** Fade-in ramp duration in milliseconds. */
 export const RAMP_MS = 2.5;
 
 /** Bounded stereo ring that buffers playout frames and fades in and out without clicks. */
