@@ -46,7 +46,7 @@ The server processes records in order and stops at the first record rejected dur
 | `/control` | Receives a control-ready message, then sends input and receives one response per request. Up to 32 replies can be queued. |
 | All | Use the `nsl1` subprotocol and binary messages. One WebSocket message contains one protocol message. A `/stream` connection without `?view=1`, or a `/control` connection, owns input and blocks `POST /input`. |
 
-`/stream` accepts only the flags `view=1`, `take=1`, `clipboard=1`, `audio=1` or `audio=pcm`, and `video=0`, in any order. The engine rejects an unknown key, a duplicate flag, any other value, `take=1` with `view=1`, and `video=0` without `audio`. `audio=1` selects Opus, `audio=pcm` selects 48 kHz stereo PCM16, and `video=0` turns off video for the socket.
+A `/stream` query is a list of flags joined with `&`, each at most once and in this order: `view=1` or `take=1`, then `clipboard=1`, then `audio=1` or `audio=pcm`, then `video=0`. The engine rejects any other key or value, a repeated flag, flags out of this order, `view=1` with `take=1`, `view=1` with `clipboard=1`, and `video=0` without `audio=1` or `audio=pcm`. For example, `/stream?take=1&clipboard=1&audio=1` and `/stream?view=1&audio=pcm&video=0` are accepted, while `/stream?audio=pcm&view=1` is rejected. `audio=1` selects Opus, `audio=pcm` selects 48 kHz stereo PCM16, and `video=0` turns off video for the socket.
 
 A `/stream?view=1` connection watches without owning input, so `POST /input` and the CLI keep working while it is connected. The server ignores input messages sent on it. To take input, close the connection and open `/stream?take=1`.
 

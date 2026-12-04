@@ -9,6 +9,7 @@ const MIC_FRAME_BYTES = MONO_BYTES_PER_MS * FRAME_MS;
 const STEREO_FRAME_BYTES = 4;
 const OUTPUT_QUEUE_CHUNKS = 50;
 const PACING_LEAD_MS = 60;
+const STREAMED_DATA_SIZE = 0xffffffff;
 const CONVERT_HINT = 'Convert it to 16-bit PCM WAV at 48000 Hz, for example with ffmpeg -i input -ar 48000 -ac 1 -c:a pcm_s16le output.wav.';
 
 /** One chunk of desktop audio: 48 kHz stereo s16le samples and the engine's capture time in microseconds. */
@@ -32,6 +33,7 @@ type Phase =
   | { name: 'closed'; error: RelayError; clean: boolean };
 
 interface Pending<Value> { resolve: (value: Value) => void; reject: (error: RelayError) => void }
+type AudioFlags = { output: boolean; microphone: boolean; micDemanded: boolean };
 type AudioState = Extract<Message, { type: 'audioState' }>;
 type AudioPacket = Extract<Message, { type: 'audio' }>;
 
@@ -43,16 +45,20 @@ function micUnavailable(): RelayError {
   return new RelayError('audio_unavailable', 'The desktop has no session microphone.', { hint: 'Microphone input works on Linux sessions with audio.mic set to on-demand.' });
 }
 
+function outputUnavailable(): RelayError {
+  return new RelayError('audio_unavailable', 'The desktop has no audio output.', { hint: 'Check audio.output in the host config, then run `screen-relay doctor` on the host.' });
+}
+
 /** One NSL1 PCM16 audio connection: a read-only tap, or the input-owning session that also carries input. */
 export class AudioLink {
   private phase: Phase = { name: 'connecting' };
   private generation = 0;
   private sequence = 0;
-  private flags = { output: false, microphone: false, micDemanded: false };
+  private flags: AudioFlags = { output: false, microphone: false, micDemanded: false };
   private readonly chunks: PcmChunk[] = [];
   private readonly readers: Pending<IteratorResult<PcmChunk>>[] = [];
   private readonly sleepers = new Set<(error: RelayError) => void>();
-  private readonly listeners = new Set<(demanded: boolean) => void>();
+  private readonly observers = new Set<(previous: AudioFlags, next: AudioFlags) => void>();
   private readonly timer: ReturnType<typeof setTimeout>;
   private readonly cancel = () => this.finish(new RelayError('canceled', 'Audio connection canceled.'));
 
@@ -74,7 +80,7 @@ export class AudioLink {
     return link;
   }
 
-  get state(): { output: boolean; microphone: boolean; micDemanded: boolean } { return { ...this.flags }; }
+  get state(): AudioFlags { return { ...this.flags }; }
 
   get ended(): RelayError | undefined { return this.phase.name === 'closed' ? this.phase.error : undefined; }
 
@@ -95,8 +101,18 @@ export class AudioLink {
 
   onMicDemand(listener: (demanded: boolean) => void): () => void {
     if (typeof listener !== 'function') throw invalid('The microphone demand listener must be a function');
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+    return this.observe((previous, next) => { if (previous.micDemanded !== next.micDemanded) listener(next.micDemanded); });
+  }
+
+  /** Calls `observer` with the previous and new state on every audio state message and returns a function that removes it. */
+  observe(observer: (previous: AudioFlags, next: AudioFlags) => void): () => void {
+    this.observers.add(observer);
+    return () => { this.observers.delete(observer); };
+  }
+
+  /** Ends the connection with `error`, which pending and later reads and writes reject with. */
+  end(error: RelayError): void {
+    this.finish(error);
   }
 
   async write(pcm: Uint8Array): Promise<void> {
@@ -168,7 +184,7 @@ export class AudioLink {
   }
 
   private update(state: AudioState): void {
-    const demanded = this.flags.micDemanded;
+    const previous = this.flags;
     this.flags = { output: state.output, microphone: state.microphone, micDemanded: state.micDemanded };
     if (this.phase.name === 'connecting') {
       this.generation = state.generation;
@@ -176,7 +192,7 @@ export class AudioLink {
       clearTimeout(this.timer);
       this.ready.resolve();
     }
-    if (demanded !== state.micDemanded) for (const listener of [...this.listeners]) listener(state.micDemanded);
+    for (const observer of [...this.observers]) observer(previous, this.flags);
   }
 
   private push(packet: AudioPacket): void {
@@ -211,12 +227,13 @@ export class AudioLink {
   }
 }
 
-/** Records `durationMs` of desktop audio from a read-only link into a 48 kHz stereo 16-bit WAV, placing chunks by capture time so silence becomes zero samples. */
+/** Records `durationMs` of desktop audio from a read-only link into a 48 kHz stereo 16-bit WAV, placing chunks by capture time so silence becomes zero samples. Rejects with `audio_unavailable` if output stops being available while it records. */
 export async function record(link: AudioLink, durationMs: number): Promise<Uint8Array> {
-  if (!link.state.output) throw new RelayError('audio_unavailable', 'The desktop has no audio output.', { hint: 'Check audio.output in the host config, then run `screen-relay doctor` on the host.' });
+  if (!link.state.output) throw outputUnavailable();
   const pcm = new Uint8Array(Math.round(durationMs * SAMPLE_RATE / 1000) * STEREO_FRAME_BYTES);
   const start = performance.now();
   const stop = setTimeout(() => link.close(), durationMs);
+  const unwatch = link.observe((_, next) => { if (!next.output) link.end(outputUnavailable()); });
   let anchorUs: number | undefined;
   try {
     for await (const chunk of link.output()) {
@@ -228,20 +245,26 @@ export async function record(link: AudioLink, durationMs: number): Promise<Uint8
       const target = Math.max(0, at);
       pcm.set(chunk.data.subarray(skip, skip + pcm.length - target), target);
     }
-  } finally { clearTimeout(stop); }
+  } finally {
+    clearTimeout(stop);
+    unwatch();
+  }
   return wavFile(pcm);
 }
 
-/** Plays mono 48 kHz s16le PCM into the session microphone in real time with about 60 ms of lead, then waits until it has played. */
+/** Plays mono 48 kHz s16le PCM into the session microphone in real time, keeping at most about 60 ms queued ahead even after the event loop stalls, then waits until it has played. */
 export async function play(link: AudioLink, pcm: Uint8Array): Promise<void> {
   if (!link.state.microphone) throw micUnavailable();
-  const start = performance.now();
+  let playedUntil = performance.now();
   for (let offset = 0; offset < pcm.length; offset += MIC_FRAME_BYTES) {
-    const wait = start + offset / MONO_BYTES_PER_MS - PACING_LEAD_MS - performance.now();
+    const frame = pcm.subarray(offset, offset + MIC_FRAME_BYTES);
+    const frameMs = frame.length / MONO_BYTES_PER_MS;
+    const wait = playedUntil + frameMs - PACING_LEAD_MS - performance.now();
     if (wait > 0) await link.sleep(wait);
-    await link.write(pcm.subarray(offset, offset + MIC_FRAME_BYTES));
+    playedUntil = Math.max(playedUntil, performance.now()) + frameMs;
+    await link.write(frame);
   }
-  const remaining = start + pcm.length / MONO_BYTES_PER_MS - performance.now();
+  const remaining = playedUntil - performance.now();
   if (remaining > 0) await link.sleep(remaining);
   await link.drained();
 }
@@ -279,8 +302,10 @@ function parseWav(data: Uint8Array): Uint8Array {
       const tag = view.getUint16(start, true);
       format = { tag: tag === 0xfffe && size >= 26 ? view.getUint16(start + 24, true) : tag, channels: view.getUint16(start + 2, true), rate: view.getUint32(start + 4, true), bits: view.getUint16(start + 14, true) };
     } else if (id === 'data') {
-      body = data.subarray(start, Math.min(data.length, start + size));
-      if (start + size >= data.length) break;
+      const streamed = size === STREAMED_DATA_SIZE;
+      if (!streamed && start + size > data.length) throw invalid('The WAV file is truncated: its data chunk runs past the end of the file');
+      body = data.subarray(start, streamed ? data.length : start + size);
+      if (streamed) break;
     }
     offset = start + size + (size & 1);
   }
@@ -289,9 +314,10 @@ function parseWav(data: Uint8Array): Uint8Array {
   if (format.tag !== 1 || format.bits !== 16) throw invalid('WAV audio must be 16-bit PCM', CONVERT_HINT);
   if (format.rate !== SAMPLE_RATE) throw invalid(`WAV audio must be 48000 Hz; this file is ${format.rate} Hz`, CONVERT_HINT);
   if (format.channels !== 1 && format.channels !== 2) throw invalid('WAV audio must be mono or stereo', CONVERT_HINT);
-  const frames = Math.floor(body.length / (format.channels * 2));
-  if (format.channels === 1) return samples(body.subarray(0, frames * 2));
-  const input = new DataView(body.buffer, body.byteOffset, frames * 4);
+  if (body.length % (format.channels * 2)) throw invalid('The WAV data ends partway through a sample frame');
+  if (format.channels === 1) return samples(body);
+  const frames = body.length / 4;
+  const input = new DataView(body.buffer, body.byteOffset, body.length);
   const mono = new Uint8Array(frames * 2);
   const output = new DataView(mono.buffer);
   for (let frame = 0; frame < frames; frame++) output.setInt16(frame * 2, (input.getInt16(frame * 4, true) + input.getInt16(frame * 4 + 2, true)) >> 1, true);

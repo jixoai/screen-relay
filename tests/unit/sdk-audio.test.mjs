@@ -96,7 +96,9 @@ class FakeSocket extends EventTarget {
   }
 
   send(data) {
-    this.sent.push(Buffer.from(data));
+    const message = Buffer.from(data);
+    this.sent.push(message);
+    FakeSocket.config.onSend?.(this, message);
   }
 
   close() {
@@ -272,6 +274,79 @@ test('injectAudio plays raw PCM and reports audio_unavailable without a micropho
     FakeSocket.config = { bits: 1 };
     await assert.rejects(client.injectAudio(new Uint8Array(raw), { format: 'pcm-s16le' }), { reason: 'audio_unavailable' });
     assert.equal(FakeSocket.current.readyState, 3);
+  } finally { globalThis.WebSocket = original; }
+});
+
+test('injectAudio keeps at most the pacing lead queued after an event-loop stall', async () => {
+  const original = globalThis.WebSocket; globalThis.WebSocket = FakeSocket;
+  const stallMs = 300;
+  const sentAt = [];
+  let resumedAt = 0;
+  FakeSocket.config = {
+    bits: 3,
+    onSend: (_, message) => {
+      if (message[5] !== 9) return;
+      sentAt.push(performance.now());
+      if (sentAt.length !== 5) return;
+      resumedAt = performance.now() + stallMs;
+      while (performance.now() < resumedAt);
+    },
+  };
+  try {
+    const started = performance.now();
+    const result = await createClient().injectAudio(new Uint8Array(MIC_FRAME_BYTES * 30), { format: 'pcm-s16le' });
+    const elapsed = performance.now() - started;
+    assert.deepEqual(result, { durationMs: 600 });
+    assert.equal(sentAt.length, 30);
+    const burst = sentAt.slice(5).filter((time) => time - resumedAt < 10).length;
+    assert.ok(burst <= 3, `sent ${burst} frames at once after the stall`);
+    assert.ok(elapsed >= 600 + stallMs - 100, `finished after ${Math.round(elapsed)} ms`);
+  } finally { globalThis.WebSocket = original; }
+});
+
+test('recordAudio rejects when output goes away mid-recording, while a live session keeps working', async () => {
+  const original = globalThis.WebSocket; globalThis.WebSocket = FakeSocket;
+  FakeSocket.config = {
+    bits: 1,
+    onOpen: (socket) => {
+      socket.dispatchMessage(audioPacket(1, 1_000_000, pcm(960, 1000)));
+      setTimeout(() => socket.sendState(0, 2), 30);
+    },
+  };
+  try {
+    const started = performance.now();
+    await assert.rejects(createClient().recordAudio({ durationMs: 2000 }), { reason: 'audio_unavailable' });
+    assert.ok(performance.now() - started < 1000);
+    assert.equal(FakeSocket.current.readyState, 3);
+    FakeSocket.config = { bits: 3 };
+    const session = await connect({ audio: true });
+    const socket = FakeSocket.current;
+    socket.sendState(2, 2);
+    await session.audio.write(new Uint8Array(4));
+    await session.input({ type: 'releaseAll' });
+    assert.equal(socket.readyState, 1);
+    assert.deepEqual(socket.sent.map(message => message[5]), [9, 3]);
+    session.close();
+  } finally { globalThis.WebSocket = original; }
+});
+
+test('injectAudio rejects truncated WAV data and partial sample frames, and accepts a streamed WAV', async () => {
+  const original = globalThis.WebSocket; globalThis.WebSocket = FakeSocket;
+  FakeSocket.config = { bits: 3 };
+  const resize = (bytes, length, declared = length - 44) => {
+    const copy = new Uint8Array(length);
+    copy.set(bytes.subarray(0, Math.min(length, bytes.length)));
+    new DataView(copy.buffer).setUint32(40, declared, true);
+    return copy;
+  };
+  try {
+    const client = createClient();
+    const mono = wav({ frames: 100 });
+    await assert.rejects(client.injectAudio(resize(mono, mono.length, 400)), { reason: 'invalid_input', message: /truncated/ });
+    await assert.rejects(client.injectAudio(resize(wav({ channels: 2, frames: 2 }), 44 + 6)), { reason: 'invalid_input', message: /partway/ });
+    await assert.rejects(client.injectAudio(resize(wav({ frames: 2 }), 44 + 5)), { reason: 'invalid_input', message: /partway/ });
+    const streamed = resize(wav({ frames: 1920, fill: () => 500 }), 44 + 1920 * 2, 0xffffffff);
+    assert.deepEqual(await client.injectAudio(streamed), { durationMs: 40 });
   } finally { globalThis.WebSocket = original; }
 });
 

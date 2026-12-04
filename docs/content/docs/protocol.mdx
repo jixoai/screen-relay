@@ -74,7 +74,7 @@ Each WebRTC session has an `events` data channel that carries cursor updates and
 
 ## Audio streams
 
-A `/stream` socket with `audio=1` receives desktop audio as Opus. Use `audio=pcm` instead for 48 kHz stereo PCM16. Add `video=0` with `audio` to turn off video for that socket. `/stream` accepts only `view=1`, `take=1`, `clipboard=1`, `audio=1` or `audio=pcm`, and `video=0`, in any order. It rejects unknown keys, duplicate flags, other values, `take=1` with `view=1`, and `video=0` without `audio`.
+A `/stream` socket with `audio=1` receives desktop audio as Opus. Use `audio=pcm` instead for 48 kHz stereo PCM16. Add `video=0` with `audio` to turn off video for that socket. Write the `/stream` flags at most once each and in this order: `view=1` or `take=1`, then `clipboard=1`, then `audio=1` or `audio=pcm`, then `video=0`. The engine rejects any other key or value, a repeated flag, flags out of this order, `view=1` with `take=1`, `view=1` with `clipboard=1`, and `video=0` without `audio=1` or `audio=pcm`. For example, `/stream?view=1&audio=pcm&video=0` is accepted and `/stream?audio=pcm&view=1` is rejected.
 
 Audio uses these message types on the stream:
 
