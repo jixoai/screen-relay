@@ -338,11 +338,15 @@ describe('audio reducer', () => {
     const reconnect = reduceAudio(resumed.model, { type: 'visible' });
     assert.deepEqual(reconnect.effects, [{ type: 'reconnect' }]);
     assert.deepEqual(reconnect.model.video, { state: 'active' });
+    const fallback = play(hidden, { type: 'link', link: 'fallback' });
+    const fallbackShown = reduceAudio(fallback, { type: 'visible' });
+    assert.deepEqual(fallbackShown.model.video, { state: 'resuming' });
+    assert.deepEqual(fallbackShown.effects, []);
     const offline = play(hidden, { type: 'link', link: 'closed' });
     assert.equal(offline.host, null);
     const offlineShown = reduceAudio(offline, { type: 'visible' });
-    assert.deepEqual(offlineShown.model.video, { state: 'resuming' });
-    assert.deepEqual(offlineShown.effects, []);
+    assert.deepEqual(offlineShown.model.video, { state: 'active' });
+    assert.deepEqual(offlineShown.effects, [{ type: 'reconnect' }]);
   });
 
   test('re-emits the track mask when a fresh host generation arrives', () => {
@@ -502,6 +506,22 @@ describe('audio reducer', () => {
     const opened = reduceAudio(muted.model, { type: 'mic-opened', requestId: 1 }).model;
     assert.deepEqual(opened.mic, { state: 'muted', requestId: 1, link: 'attached' });
     assert.equal(micSending(opened), false);
+  });
+
+  test('keeps a user microphone block across control release and host changes until unblocked', () => {
+    const blocked = play(start({ permission: 'granted' }), host({ micDemanded: true }), { type: 'mic-block' });
+    assert.deepEqual(blocked.mic, { state: 'blocked', by: 'user' });
+    const viewing = play(blocked, { type: 'input', input: 'viewing' }, host({ generation: 2, microphone: false, micDemanded: false }));
+    assert.deepEqual(viewing.mic, { state: 'blocked', by: 'user' });
+    const retaken = reduceAudio(
+      play(viewing, { type: 'input', input: 'controlling' }),
+      host({ generation: 3, microphone: true, micDemanded: true }),
+    );
+    assert.deepEqual(retaken.model.mic, { state: 'blocked', by: 'user' });
+    assert.deepEqual(retaken.effects, []);
+    const unblocked = reduceAudio(retaken.model, { type: 'mic-unblock' });
+    assert.equal(unblocked.model.mic.state, 'opening');
+    assert.equal(unblocked.effects[0]?.type, 'open-mic');
   });
 
   test('never mutates the model it is given', () => {

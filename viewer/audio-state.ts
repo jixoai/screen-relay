@@ -12,7 +12,7 @@ export type HostAudio = {
   backgroundContinue: boolean; echoCancellation: boolean; noiseSuppression: boolean; autoGainControl: boolean;
 };
 export type AudioSettings = {
-  output: OutputChoice; volume: number; deviceId: string; mic: 'on' | 'muted';
+  output: OutputChoice; volume: number; deviceId: string; mic: 'on' | 'muted' | 'blocked';
   background: BackgroundOverride; echoCancellation: Override; noiseSuppression: Override; autoGainControl: Override;
 };
 export type Unavailable = 'connecting' | 'unsupported' | 'host';
@@ -224,6 +224,10 @@ function stepMic(model: AudioModel, mic: MicState, allocate: () => number, effec
     if (mic.state === 'unavailable' && mic.reason === 'unsupported') return mic;
     return stop(mic, { state: 'unavailable', reason: 'unsupported' }, effects);
   }
+  if (model.settings.mic === 'blocked') {
+    if (mic.state === 'blocked' && mic.by === 'user') return mic;
+    return stop(mic, { state: 'blocked', by: 'user' }, effects);
+  }
   if (isOpen(mic) && mic.link === 'grace') {
     if (!controlling(model)) return stop(mic, { state: 'idle' }, effects);
     if (host === null) return mic;
@@ -348,23 +352,28 @@ function applyEvent(model: AudioModel, event: AudioEvent, effects: AudioEffect[]
       return mic.state === 'opening' && mic.requestId === event.requestId ? { ...model, mic: { state: 'failed', reason: event.reason } } : model;
     }
     case 'mic-mute': {
+      if (model.settings.mic === 'blocked') return model;
       const settings: AudioSettings = { ...model.settings, mic: 'muted' };
       const mic: MicState = model.mic.state === 'live' ? { ...model.mic, state: 'muted' } : model.mic;
       return { ...model, settings, mic };
     }
     case 'mic-unmute': {
+      if (model.settings.mic === 'blocked') return model;
       const settings: AudioSettings = { ...model.settings, mic: 'on' };
       const mic: MicState = model.mic.state === 'muted' ? { ...model.mic, state: 'live' } : model.mic;
       return { ...model, settings, mic };
     }
     case 'mic-block': {
+      const settings: AudioSettings = { ...model.settings, mic: 'blocked' };
       const mic = model.mic;
-      if (isOpen(mic)) return { ...model, mic: stop(mic, { state: 'blocked', by: 'user' }, effects) };
-      if (mic.state === 'opening' || mic.state === 'idle' || mic.state === 'permission-needed' || mic.state === 'failed') return { ...model, mic: { state: 'blocked', by: 'user' } };
-      return model;
+      if (isOpen(mic)) return { ...model, settings, mic: stop(mic, { state: 'blocked', by: 'user' }, effects) };
+      return { ...model, settings, mic: { state: 'blocked', by: 'user' } };
     }
-    case 'mic-unblock':
-      return model.mic.state === 'blocked' && model.mic.by === 'user' ? { ...model, mic: { state: 'idle' } } : model;
+    case 'mic-unblock': {
+      if (model.settings.mic !== 'blocked' && !(model.mic.state === 'blocked' && model.mic.by === 'user')) return model;
+      const settings: AudioSettings = { ...model.settings, mic: 'on' };
+      return { ...model, settings, mic: { state: 'idle' } };
+    }
     case 'mic-grace-expired': {
       const mic = model.mic;
       if (!isOpen(mic) || mic.link !== 'grace' || mic.requestId !== event.requestId) return model;
@@ -388,8 +397,13 @@ function applyEvent(model: AudioModel, event: AudioEvent, effects: AudioEffect[]
     }
     case 'visible': {
       if (model.video.state === 'suspended') {
-        if (model.host !== null) effects.push(trackMask(true));
-        return { ...model, video: { state: 'resuming' } };
+        if (model.host !== null) {
+          effects.push(trackMask(true));
+          return { ...model, video: { state: 'resuming' } };
+        }
+        if (model.link === 'fallback') return { ...model, video: { state: 'resuming' } };
+        effects.push({ type: 'reconnect' });
+        return { ...model, video: { state: 'active' } };
       }
       if (model.video.state === 'active') effects.push({ type: 'reconnect' });
       return model;
