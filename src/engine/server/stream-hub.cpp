@@ -863,7 +863,7 @@ void StreamHub::reconcileAudioOutput() {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool wanted = std::any_of(subscribers_.begin(), subscribers_.end(),
         [](const std::shared_ptr<Subscriber>& sub) { return sub && sub->audio != AudioFormat::none; });
-    if (audio_state_ == HubState::idle && wanted) {
+    if (audio_state_ == HubState::idle && wanted && audio_caps_.output) {
       audio_state_ = HubState::streaming;
       action = Action::start;
     } else if (audio_state_ == HubState::streaming && !wanted) {

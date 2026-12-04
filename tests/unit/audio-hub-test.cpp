@@ -671,6 +671,44 @@ void hubTests() {
     require(h.hub->micState() == MicState::idle, "the mic must promote to idle once reported");
     require(audio->mic_starts.load() == 1, "refresh must start mic demand once");
   }
+
+  {
+    TestHub h;
+    h.start();
+    auto audio = std::make_shared<FakeAudioState>();
+    audio->caps.output = true;
+    std::string error;
+    require(h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error), "outage startAudio failed");
+    require(h.hub->audioState() == HubState::idle, "audio must idle after start");
+    require(audio->start_outputs.load() == 0, "startAudio must not start output without subscribers");
+
+    audio->caps.output = false;
+    h.hub->refreshAudioCapabilities();
+    require(h.hub->audioState() == HubState::idle, "an output outage must keep audio idle");
+
+    auto sub = h.hub->attach(SubscriberRole::watch, 20, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
+    require(sub != nullptr, "outage subscriber attach failed");
+    require(h.hub->audioState() == HubState::idle, "a subscriber must not start output during an outage");
+    require(audio->start_outputs.load() == 0, "startOutput must not run during an outage");
+    require(h.hub->audioError().empty(), "an outage must not record an audio error");
+    require((h.hub->audioStatus(sub).flags & audio_state_output) == 0,
+            "the output bit must stay clear during an outage");
+
+    audio->caps.output = true;
+    h.hub->refreshAudioCapabilities();
+    require(h.hub->audioState() == HubState::streaming,
+            "output recovery must start streaming for the waiting subscriber");
+    require(audio->start_outputs.load() == 1, "output recovery must start output once");
+    require((h.hub->audioStatus(sub).flags & audio_state_output) != 0,
+            "the output bit must return after recovery");
+    const auto pcm = tone(audio_frame_samples);
+    const uint64_t capture = 8000000;
+    audio->on_pcm(pcm.data(), audio_frame_samples, capture);
+    AudioPacket packet;
+    bool more = false;
+    require(h.hub->popAudio(sub, capture, packet, more), "a waiting subscriber must receive audio after recovery");
+    require(packet.frame && !packet.frame->pcm.empty(), "the recovered packet must carry PCM");
+  }
 }
 }  // namespace
 

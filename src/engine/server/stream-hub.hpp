@@ -194,7 +194,7 @@ class StreamHub {
   void onAudioError(const std::string& message);
   void onMicDemand(bool demanded);
   void bumpAudioRevisionLocked();
-  /** Moves audio between idle and streaming to match the subscribers that want audio, starting or stopping backend output outside the lock. */
+  /** Moves audio between idle and streaming to match the subscribers that want audio while the backend reports output, starting or stopping backend output outside the lock. */
   void reconcileAudioOutput();
   /** Runs resumeVideo with the given timestamp, so a new subscriber waits for its first IDR from the moment it attached. */
   void resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now);
