@@ -81,6 +81,10 @@ class InstallCommandTest(unittest.TestCase):
                 "install",
                 "--prefix",
                 str(prefix),
+                "--no-global",
+                "--location=project",
+                "--no-dry-run",
+                "--no-package-lock-only",
                 "--ignore-scripts",
                 "--no-audit",
                 "--no-fund",
@@ -261,6 +265,84 @@ class MainTest(unittest.TestCase):
             self.assertIn("registry down", stderr.getvalue())
             cli_root = Path(cache_root) / "screen-relay" / "cli"
             self.assertEqual(list(cli_root.iterdir()), [])
+
+    def test_recovers_from_preexisting_incomplete_cache_target(self) -> None:
+        for kind in ("broken_dir", "file"):
+            with (
+                self.subTest(kind=kind),
+                tempfile.TemporaryDirectory() as bin_dir,
+                tempfile.TemporaryDirectory() as cache_root,
+            ):
+                node = make_executable(Path(bin_dir) / "node", "#!/bin/sh\n")
+                make_executable(Path(bin_dir) / "npm", "#!/bin/sh\n")
+                target = Path(cache_root) / "screen-relay" / "cli" / screen_relay.__version__
+                if kind == "broken_dir":
+                    (target / "junk").mkdir(parents=True)
+                    (target / "junk" / "partial").write_text("broken")
+                else:
+                    target.parent.mkdir(parents=True)
+                    target.write_text("not a directory")
+
+                def fake_run(
+                    argv: list[str],
+                    **kwargs: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    if argv[1:] == ["-v"]:
+                        return subprocess.CompletedProcess(argv, 0, stdout="v24.0.0\n", stderr="")
+                    prefix = Path(argv[argv.index("--prefix") + 1])
+                    entry = prefix / cli.ENTRY_PATH
+                    entry.parent.mkdir(parents=True, exist_ok=True)
+                    entry.write_text(FAKE_RELAY_CLI)
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+                with (
+                    mock.patch.object(cli, "WINDOWS", False),
+                    mock.patch.dict(os.environ, {"PATH": bin_dir, "XDG_CACHE_HOME": cache_root}),
+                    mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
+                ):
+                    entry, status = cli.ensure_cli(node)
+                self.assertEqual(status, 0)
+                self.assertEqual(entry, target / cli.ENTRY_PATH)
+                self.assertEqual(
+                    [p.name for p in target.parent.iterdir()], [screen_relay.__version__]
+                )
+
+    def test_rejects_node_older_than_22_on_cold_cache(self) -> None:
+        stderr = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as bin_dir,
+            tempfile.TemporaryDirectory() as cache_root,
+        ):
+            node = make_executable(Path(bin_dir) / "node", "#!/bin/sh\n")
+            make_executable(Path(bin_dir) / "npm", "#!/bin/sh\n")
+            old_node = subprocess.CompletedProcess([], 0, stdout="v20.18.0\n", stderr="")
+            with (
+                mock.patch.object(cli, "WINDOWS", False),
+                mock.patch.dict(os.environ, {"PATH": bin_dir, "XDG_CACHE_HOME": cache_root}),
+                mock.patch.object(cli.subprocess, "run", return_value=old_node) as run_mock,
+                redirect_stderr(stderr),
+            ):
+                entry, status = cli.ensure_cli(node)
+        self.assertIsNone(entry)
+        self.assertEqual(status, 1)
+        self.assertIn("Node.js 22", stderr.getvalue())
+        self.assertIn("v20.18.0", stderr.getvalue())
+        run_mock.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_verified_entry_rejects_symlinked_cache_root(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as cache_root,
+            tempfile.TemporaryDirectory() as outside_dir,
+        ):
+            outside = Path(outside_dir)
+            outside_entry = outside / cli.ENTRY_PATH
+            outside_entry.parent.mkdir(parents=True)
+            outside_entry.write_text(FAKE_RELAY_CLI)
+            target = Path(cache_root) / "screen-relay" / "cli" / screen_relay.__version__
+            target.parent.mkdir(parents=True)
+            target.symlink_to(outside)
+            self.assertIsNone(cli.verified_entry(target))
 
     def test_waits_for_the_child_after_ctrl_c_on_windows(self) -> None:
         process = mock.MagicMock()

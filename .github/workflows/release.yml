@@ -137,16 +137,23 @@ jobs:
           uv run --isolated --no-project --python 3.11
           --with dist-python/screen_relay-*.whl
           python -m unittest discover -s python/tests -v
-      - name: Check that the wheel runs the published npm CLI
+      - name: Check that the wheel and sdist run the published npm CLI
         working-directory: ${{ runner.temp }}
         env:
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
           set -euo pipefail
           WHEEL="$GITHUB_WORKSPACE"/dist-python/screen_relay-"$VERSION"-py3-none-any.whl
+          SDIST="$GITHUB_WORKSPACE"/dist-python/screen_relay-"$VERSION".tar.gz
           for attempt in 1 2 3 4 5 6; do
             if OUTPUT=$(uvx --from "$WHEEL" screen-relay --version) && [ "$OUTPUT" = "$VERSION" ]; then
               echo "The wheel runs screen-relay $OUTPUT"
+              SDIST_OUTPUT=$(uvx --from "$SDIST" screen-relay --version)
+              if [ "$SDIST_OUTPUT" != "$VERSION" ]; then
+                echo "Expected $VERSION from sdist, got '${SDIST_OUTPUT:-}'"
+                exit 1
+              fi
+              echo "The sdist runs screen-relay $SDIST_OUTPUT"
               exit 0
             fi
             echo "Attempt $attempt: expected $VERSION, got '${OUTPUT:-}'; npm may still be propagating"
