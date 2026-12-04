@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Failure } from '../output.js';
 
 export const DEFAULT_PORT = 8080;
-export const COMPONENTS: string[] = ['display', 'dbus', 'desktop', 'engine', 'apps'];
+export const COMPONENTS: string[] = ['display', 'dbus', 'audio', 'desktop', 'engine', 'apps'];
 export const LAUNCHER_DIR = dirname(fileURLToPath(import.meta.url));
 
 declare const __RELAY_VERSION__: string;

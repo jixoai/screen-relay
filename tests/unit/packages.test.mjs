@@ -18,7 +18,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'packages.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { detectFamily, packagesFor, rows } = await import(pathToFileURL(bundlePath).href);
+const { detectFamily, installedCheck, packagesFor, rows } = await import(pathToFileURL(bundlePath).href);
 
 test('detectFamily maps os-release ID and ID_LIKE to a package family', () => {
   const cases = [
@@ -40,6 +40,24 @@ test('packagesFor maps logical names to distro packages, skipping unavailable ce
   assert.deepEqual(packagesFor('pacman', ['wayland-dev']), ['wayland', 'wayland-protocols']);
   assert.deepEqual(packagesFor('apt', ['linux-headers']), []);
   assert.throws(() => packagesFor('apt', ['no-such-package']), /unknown package name: no-such-package/);
+});
+
+test('packagesFor resolves the audio and pipewire names on every family', () => {
+  const names = ['opus-dev', 'pulse-dev', 'pulseaudio', 'alsa-pulse', 'pipewire-pulse', 'pipewire-alsa'];
+  for (const family of ['apt', 'dnf', 'pacman', 'apk']) {
+    for (const name of names) {
+      assert.ok(packagesFor(family, [name]).length > 0, `${family} ${name}`);
+    }
+  }
+  assert.deepEqual(packagesFor('apt', ['pipewire-audio']), ['pipewire-audio']);
+  assert.deepEqual(packagesFor('dnf', ['pipewire-audio']), []);
+});
+
+test('installedCheck returns the per-family probe argv', () => {
+  assert.deepEqual(installedCheck('apt', 'pulseaudio'), ['dpkg-query', '-W', '-f=${Status}', 'pulseaudio']);
+  assert.deepEqual(installedCheck('dnf', 'pulseaudio'), ['rpm', '-q', 'pulseaudio']);
+  assert.deepEqual(installedCheck('pacman', 'pulseaudio'), ['pacman', '-Q', 'pulseaudio']);
+  assert.deepEqual(installedCheck('apk', 'pulseaudio'), ['apk', 'info', '-e', 'pulseaudio']);
 });
 
 test('every packages.tsv row has six non-empty fields and no repeated logical name', () => {

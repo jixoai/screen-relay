@@ -1,3 +1,4 @@
+#include "backends/linux/audio.hpp"
 #include "core/capture.hpp"
 #include "core/wait.hpp"
 #ifdef __APPLE__
@@ -395,6 +396,125 @@ static void bufferedDamageDrainedWithoutWake() {
   require(state->captures >= 2, "buffered damage did not trigger a second capture");
   encoder.stop();
 }
+/// A stream added while the snapshot is enumerated is fetched after listDone instead of being missed.
+static void watcherCatchesStreamAddedDuringSnapshot() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 7;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, 9});
+  watch.listed({2, 9});
+  watch.event(StreamEvent::added, 5);
+  const auto fetch = watch.listDone();
+  require(fetch.size() == 1 && fetch[0] == 5, "stream added mid-snapshot was not queued for fetch");
+  require(watch.state() == WatchState::watching, "listDone did not start watching");
+  require(!watch.demanded(), "a stream demanded before its mid-snapshot fetch");
+  watch.fetched({5, mic});
+  require(watch.demanded(), "stream added mid-snapshot did not demand after its fetch");
+}
+
+/// A snapshot entry that arrives after the stream was removed is ignored.
+static void watcherIgnoresRemovedSnapshotEntry() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 4;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.event(StreamEvent::removed, 6);
+  watch.listed({6, mic});
+  require(watch.listDone().empty(), "removed stream was queued for fetch");
+  require(!watch.demanded(), "removed stream was restored by the snapshot list");
+}
+
+/// A removed stream stays gone when its pending reply lands, and later streams still work.
+static void watcherDropsLateReplyForRemovedStream() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 3;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, 9});
+  require(watch.listDone().empty(), "snapshot with no mid-snapshot change queued a fetch");
+  require(!watch.demanded(), "a stream on another source demanded the microphone");
+  const auto pending = watch.event(StreamEvent::added, 2);
+  require(pending.size() == 1 && pending[0] == 2, "added stream was not queued for fetch");
+  watch.event(StreamEvent::removed, 2);
+  watch.fetched({2, mic});
+  require(!watch.demanded(), "the late reply revived a removed stream");
+  const auto later = watch.event(StreamEvent::added, 3);
+  require(later.size() == 1 && later[0] == 3, "a later stream was not queued for fetch");
+  watch.fetched({3, mic});
+  require(watch.demanded(), "a later stream did not demand after a removed stream reply");
+}
+
+/// A fetch whose stream no longer exists drops it, whether it came from the snapshot or an event.
+static void watcherClearsMissingStreams() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 5;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, mic});
+  watch.listDone();
+  require(watch.demanded(), "listed stream did not demand the microphone");
+  watch.missing(1);
+  require(!watch.demanded(), "missing snapshot entry still demanded the microphone");
+  const auto pending = watch.event(StreamEvent::added, 2);
+  require(pending.size() == 1 && pending[0] == 2, "added stream was not queued for fetch");
+  watch.missing(2);
+  require(!watch.demanded(), "missing event stream still demanded the microphone");
+}
+
+/// Corked, meter, internal, and foreign streams are excluded, and uncorking a stream flips demand.
+static void watcherExcludesCorkedInternalAndMeterStreams() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 11;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, mic, true});
+  watch.listed({2, mic, false, true});
+  watch.listed({3, mic, false, false, true});
+  watch.listed({4, 12});
+  watch.listDone();
+  require(!watch.demanded(), "corked, meter, internal, or foreign stream demanded the microphone");
+  auto changed = watch.event(StreamEvent::changed, 1);
+  require(changed.size() == 1 && changed[0] == 1, "uncork change was not queued for fetch");
+  watch.fetched({1, mic});
+  require(watch.demanded(), "uncorked stream did not demand the microphone");
+  changed = watch.event(StreamEvent::changed, 1);
+  require(changed.size() == 1 && changed[0] == 1, "recork change was not queued for fetch");
+  watch.fetched({1, mic, true});
+  require(!watch.demanded(), "recorked stream still demanded the microphone");
+}
+
+/// Demand waits for the snapshot to finish, and a reconnect rebuilds it from a fresh snapshot.
+static void watcherRebuildsOnReconnect() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 2;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  require(watch.state() == WatchState::subscribing, "connected did not subscribe");
+  watch.subscribed();
+  watch.listed({1, mic});
+  require(!watch.demanded(), "listed stream demanded before the snapshot finished");
+  watch.listDone();
+  require(watch.demanded(), "finished snapshot did not demand for the listed stream");
+  watch.disconnected();
+  require(watch.state() == WatchState::disconnected && !watch.demanded(), "disconnect kept state or demand");
+  watch.connected(mic);
+  require(watch.state() == WatchState::subscribing && !watch.demanded(), "reconnect kept demand");
+  watch.subscribed();
+  watch.listed({5, 9});
+  watch.listDone();
+  require(!watch.demanded(), "reconnect kept a stream from the previous snapshot");
+  const auto pending = watch.event(StreamEvent::added, 6);
+  require(pending.size() == 1 && pending[0] == 6, "stream added in the new cycle was not queued for fetch");
+  watch.fetched({6, mic});
+  require(watch.demanded(), "new cycle did not demand for a fetched stream");
+}
+
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -402,10 +522,13 @@ int main() {
     fullScreenDamage(1920, 1080); fullScreenDamage(1366, 768);
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
     bufferedDamageDrainedWithoutWake();
+    watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
+    watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
+    watcherExcludesCorkedInternalAndMeterStreams(); watcherRebuildsOnReconnect();
 #ifdef __APPLE__
     zeroCopyRefinementPreservesImage();
 #endif
-    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown and invalid frames passed");
+    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames and mic demand watcher passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "backend source: %s\n", error.what()); return 1;

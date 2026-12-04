@@ -10,9 +10,12 @@ BACKENDS ?= x11
 HAS_WAYLAND = $(filter wayland,$(BACKENDS))
 HAS_MACOS = $(filter macos,$(BACKENDS))
 AVAILABLE_BACKENDS = x11 wayland windows macos
-BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst
+AUDIO_ENABLED = $(if $(filter 0,$(RELAY_AUDIO)),,1)
+AUDIO_PKGS_linux = $(if $(AUDIO_ENABLED),libpulse)
+AUDIO_SRCS = src/engine/backends/linux/audio.cpp
+BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst $(AUDIO_PKGS_linux)
 BACKEND_DIR_x11 = linux/x11
-BACKEND_PKGS_wayland = wayland-client xkbcommon
+BACKEND_PKGS_wayland = wayland-client xkbcommon $(AUDIO_PKGS_linux)
 BACKEND_DIR_wayland = linux/wayland
 BACKEND_DIR_windows = windows
 BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt
@@ -62,7 +65,7 @@ CORE_SRCS = $(wildcard src/engine/core/*.cpp)
 ENCODER_PLATFORM_SRCS = $(if $(HAS_MACOS),src/engine/backends/macos/vt_encoder.mm)
 ENCODER_PLATFORM_FLAGS = $(if $(HAS_MACOS),$(BACKEND_FLAGS_macos) -fobjc-arc) $(if $(filter windows,$(BACKENDS)),$(BACKEND_FLAGS_windows))
 ENCODER_PLATFORM_LIBS = $(if $(HAS_MACOS),-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation)
-BACKEND_SRCS = $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm))
+BACKEND_SRCS = $(filter-out $(if $(AUDIO_ENABLED),,$(AUDIO_SRCS)),$(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm)) $(if $(filter x11 wayland,$(BACKENDS)),src/engine/backends/linux/audio.cpp))
 BACKEND_OBJCXXFLAGS = $(if $(filter %.mm,$(BACKEND_SRCS)),-fobjc-arc)
 ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
 HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
@@ -172,7 +175,9 @@ build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub
 test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test
 
-build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
+AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp
+
+build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
 	mkdir -p build
 	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale) $(ENCODER_PLATFORM_LIBS)
 

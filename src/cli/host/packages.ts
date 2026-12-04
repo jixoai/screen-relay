@@ -76,6 +76,16 @@ export function provides(name: string): boolean {
   return rows().some((row) => row[1] === name);
 }
 
+/** The argv that exits 0 when the package is installed; apt prints a status word the caller must check for 'install ok installed'. */
+export function installedCheck(family: Family, name: string): string[] {
+  switch (family) {
+    case 'apt': return ['dpkg-query', '-W', '-f=${Status}', name];
+    case 'dnf': return ['rpm', '-q', name];
+    case 'pacman': return ['pacman', '-Q', name];
+    case 'apk': return ['apk', 'info', '-e', name];
+  }
+}
+
 /** The non-interactive install command to paste, with prefix '' or 'sudo '. */
 export function installCommand(family: Family, packages: string[], prefix: string): string {
   const list = packages.join(' ');

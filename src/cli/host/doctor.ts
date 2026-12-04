@@ -11,7 +11,7 @@ import { DEFAULT_PORT, clearedCommand, isLinux, run, spawnCleared, which } from 
 import type { HostArgs } from './common.js';
 import { detectFamily, installCommand as packageCommand, packagesFor, type Family } from './packages.js';
 import { stateDir } from './state.js';
-import { BACKEND_PROGRAMS, findEngine, installCommand, resolveBackend, startXvfb, xQuery } from './supervisor.js';
+import { BACKEND_PROGRAMS, findEngine, installCommand, resolveBackend, startPulse, startXvfb, xQuery } from './supervisor.js';
 import { engineEnvironment, engineWorkingDirectory, MSYS2_ROOT, msys2Fix, msys2Installation, windowsSessionId } from './windows.js';
 
 const TINY_SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
@@ -57,6 +57,20 @@ function findLibrary(name: string): string | null {
       const library = readdirSync(directory, { withFileTypes: true }).find((entry) => entry.name.startsWith(prefix) && (entry.isFile() || entry.isSymbolicLink()));
       if (library) return library.name;
     } catch {}
+  }
+  return null;
+}
+
+function findPulsePlugin(): string | null {
+  const directories = ['/usr/lib/alsa-lib', '/usr/lib64/alsa-lib'];
+  try {
+    for (const entry of readdirSync('/usr/lib', { withFileTypes: true })) {
+      if (entry.isDirectory()) directories.push(join('/usr/lib', entry.name, 'alsa-lib'));
+    }
+  } catch {}
+  for (const directory of directories) {
+    const file = join(directory, 'libasound_module_pcm_pulse.so');
+    if (existsSync(file)) return file;
   }
   return null;
 }
@@ -182,6 +196,30 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
           try { accessSync('/tmp', constants.W_OK); socketUsable = true; } catch {}
         }
         check('/tmp/.X11-unix', socketUsable, socketUsable ? 'usable' : 'not writable for Xvfb', `${sudo}mkdir -p /tmp/.X11-unix && ${sudo}chmod 1777 /tmp/.X11-unix`);
+      }
+      check('pulseaudio', Boolean(which('pulseaudio')), which('pulseaudio') ?? 'not found', packageHint(['pulseaudio']), 'warn');
+      const pulsePlugin = findPulsePlugin();
+      check('alsa pulse plugin', Boolean(pulsePlugin), pulsePlugin ?? 'not found', packageHint(['alsa-pulse']), 'warn');
+      if (which('pulseaudio')) {
+        const scratch = mkdtempSync(join(tmpdir(), 'relay-audio-'));
+        const children: ChildProcess[] = [];
+        try {
+          await startPulse((command, options) => {
+            const child = spawnCleared(command, { ...options, detached: true });
+            children.push(child);
+            return child;
+          }, scratch);
+          check('audio', true, 'private speaker, monitor, and microphone loaded', '', 'warn');
+        } catch (error) {
+          const failure = error instanceof Failure ? error : new Failure('component_failed', String(error));
+          check('audio', false, failure.message, 'Video still works without audio; read the pulseaudio output above.', 'warn');
+        } finally {
+          for (const child of children) {
+            if (child.pid) try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+            if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve));
+          }
+          rmSync(scratch, { recursive: true, force: true });
+        }
       }
     }
     const free = await new Promise<boolean>((resolve) => {

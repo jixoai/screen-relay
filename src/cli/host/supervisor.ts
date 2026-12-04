@@ -45,10 +45,17 @@ export type SessionArgs = HostArgs & {
   encoder?: string;
   'ice-server'?: string[];
   'ice-servers-file'?: string;
+  'audio-output'?: 'auto' | 'off';
+  mic?: 'on-demand' | 'off';
+  'audio-background'?: 'continue' | 'pause';
+  'echo-cancellation'?: boolean | 'on' | 'off';
+  'noise-suppression'?: boolean | 'on' | 'off';
+  'auto-gain-control'?: boolean | 'on' | 'off';
 };
 
 type EngineTarget = { url: string; token?: string | null; certificate?: string | null; connect?: string | null };
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const OPTIONAL_COMPONENTS = new Set(['audio']);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -123,6 +130,66 @@ export async function startXvfb(
   const display = `:${text.trim()}`;
   authorize(display);
   return display;
+}
+
+/** The private PulseAudio script: a stereo speaker, its monitor, a virtual microphone, and a native socket loaded last. */
+export function pulseScript(directory: string): string {
+  return [
+    'load-module module-null-sink sink_name=relay_speaker rate=48000 channels=2 sink_properties=device.description=screen-relay-speaker',
+    'load-module module-null-sink sink_name=relay_mic_sink rate=48000 channels=1 sink_properties=device.description=screen-relay-mic-input',
+    'load-module module-remap-source source_name=relay_mic master=relay_mic_sink.monitor channels=1 source_properties=device.description=screen-relay-microphone',
+    'set-default-sink relay_speaker',
+    'set-default-source relay_mic',
+    `load-module module-native-protocol-unix socket=${join(directory, 'native')} auth-cookie=${join(directory, 'cookie')}`,
+  ].join('\n') + '\n';
+}
+
+/** The environment that points desktop apps and the engine at the private PulseAudio daemon. */
+export function pulseEnvironment(directory: string): Record<string, string> {
+  const environment: Record<string, string> = {
+    PULSE_SERVER: `unix:${join(directory, 'native')}`,
+    PULSE_SINK: 'relay_speaker',
+    PULSE_SOURCE: 'relay_mic',
+    PULSE_COOKIE: join(directory, 'cookie'),
+  };
+  if (existsSync('/usr/share/alsa/alsa.conf') && !directory.includes(':') && !/\s/.test(directory)) {
+    environment.ALSA_CONFIG_PATH = `/usr/share/alsa/alsa.conf:${join(directory, 'asound.conf')}`;
+  }
+  return environment;
+}
+
+/** Starts the session's private PulseAudio daemon and resolves once its native socket exists. */
+export async function startPulse(
+  start: (command: string[], options: SpawnOptions) => ChildProcess,
+  directory: string,
+  signal?: AbortSignal,
+  timeout = 5000,
+): Promise<ChildProcess> {
+  rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory, { mode: 0o700 });
+  writeFileSync(join(directory, 'pulse.pa'), pulseScript(directory));
+  writeFileSync(join(directory, 'asound.conf'), 'pcm.!default { type pulse }\nctl.!default { type pulse }\n');
+  const child = start(['pulseaudio', '-n', '-F', join(directory, 'pulse.pa'), '--daemonize=no', '--use-pid-file=no', '--exit-idle-time=-1'], {
+    env: { ...process.env, PULSE_RUNTIME_PATH: join(directory, 'runtime'), PULSE_STATE_PATH: join(directory, 'state') },
+  });
+  const socket = join(directory, 'native');
+  const deadline = Date.now() + timeout;
+  const failed = (code: string, message: string) => new Failure(code, message, 'Install pulseaudio and run `screen-relay doctor`.', { component: 'audio' });
+  try {
+    await waitSpawn(child);
+    for (;;) {
+      if (signal?.aborted) throw failed('canceled', 'Audio start was canceled');
+      if (child.exitCode !== null || child.signalCode !== null) throw failed('component_failed', `pulseaudio exited with code ${child.exitCode ?? child.signalCode}`);
+      try {
+        if (lstatSync(socket).isSocket()) return child;
+      } catch {}
+      if (Date.now() > deadline) throw failed('timeout', 'pulseaudio did not create its socket');
+      await sleep(100);
+    }
+  } catch (error) {
+    if (error instanceof Failure) throw error;
+    throw failed('component_failed', error instanceof Error ? error.message : String(error));
+  }
 }
 
 export function xQuery(env: NodeJS.ProcessEnv, ...command: string[]): string {
@@ -202,6 +269,7 @@ export class Session {
   checkChildren(): void {
     this.args.signal?.throwIfAborted();
     for (const [name, child] of this.children) {
+      if (OPTIONAL_COMPONENTS.has(name)) continue;
       const error = this.errors.get(name);
       if (error) throw this.failure(name, 'component_failed', `Cannot start ${name}: ${error.message}`);
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -332,9 +400,22 @@ export class Session {
       resolution = this.args.resolution;
     }
     if (ownBus) await this.startBus();
+    if (!attached && (backend === 'x11' || backend === 'wayland') && !(this.args['audio-output'] === 'off' && this.args.mic === 'off')) {
+      const pulse = join(this.dir, 'pulse');
+      if (Buffer.byteLength(join(pulse, 'native')) <= 100) {
+        Object.assign(this.env, pulseEnvironment(pulse));
+        if (which('pulseaudio')) {
+          try {
+            await startPulse((command, options) => this.spawn('audio', command, { ...options, env: { ...options.env, ...this.env } }), pulse, this.args.signal);
+          } catch (error) {
+            if (this.args.signal?.aborted) throw error;
+          }
+        }
+      }
+    }
     if (desktop === 'xfce' && !this.args.display) writeCompositing(this.env.XDG_CONFIG_HOME, compositing(this.args.compositor, this.args.fps));
     const environment: Record<string, string> = {};
-    for (const key of ['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ICEAUTHORITY']) {
+    for (const key of ['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ICEAUTHORITY', 'PULSE_SERVER', 'PULSE_SINK', 'PULSE_SOURCE', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH']) {
       const value = this.env[key];
       if (value) environment[key] = value;
     }
@@ -352,6 +433,14 @@ export class Session {
     const viewer = join(LAUNCHER_DIR, '..', 'viewer');
     if (!existsSync(join(dirname(engine), 'viewer')) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
     if (this.args.output) engineCommand.push('--output', this.args.output);
+    if (this.args['audio-output'] !== undefined) engineCommand.push('--audio-output', this.args['audio-output']);
+    if (this.args.mic !== undefined) engineCommand.push('--mic', this.args.mic);
+    if (this.args['audio-background'] !== undefined) engineCommand.push('--audio-background', this.args['audio-background']);
+    for (const flag of ['echo-cancellation', 'noise-suppression', 'auto-gain-control'] as const) {
+      const value = this.args[flag];
+      if (value !== undefined) engineCommand.push(`--${flag}`, value === true ? 'on' : value === false ? 'off' : value);
+    }
+    if (this.args.display) engineCommand.push('--audio-attached');
     if (bind !== '127.0.0.1' || this.args.public || this.args['allow-origin'] || attaches(backend)) {
       token = randomBytes(32).toString('hex');
       const tokenFile = join(this.dir, 'token');
@@ -461,6 +550,7 @@ export class Session {
     }
     await sweep(this.dir);
     try { rmSync(join(this.dir, 'ice-servers'), { force: true }); } catch {}
+    try { rmSync(join(this.dir, 'pulse'), { recursive: true, force: true }); } catch {}
     if (this.runtimeDir) {
       cleanupWaylandRuntime(this.data);
       delete this.env.XDG_RUNTIME_DIR;

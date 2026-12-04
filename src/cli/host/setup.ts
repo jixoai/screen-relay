@@ -8,7 +8,7 @@ import { interactive } from '../mode.js';
 import { count, duration, emit, Failure, nextStep, printWarning, quote, receipt, row } from '../output.js';
 import { theme } from '../theme.js';
 import { engineDirectory, isLinux, LAUNCHER_DIR, requireHost, run, which, type HostArgs } from './common.js';
-import { detectFamily, groupPackages, installCommand, packagesFor, provides } from './packages.js';
+import { detectFamily, groupPackages, installCommand, installedCheck, packagesFor, provides } from './packages.js';
 import { claimLock, lockOwnerAlive } from './state.js';
 import { compiledBackends, findEngine, requestedBackend, sessionNeeds } from './supervisor.js';
 import { forgetMsys2Installation, MSYS2_PATH, msys2Failure, msys2Installation, msys2Shell, repairMsys2, wingetPath } from './windows.js';
@@ -139,6 +139,13 @@ function packageWork(groups: string[], args: Args): { manager: string; packages:
       'Install the build tools and libraries yourself, then run screen-relay install again to build the engine. screen-relay doctor lists what is missing.');
   }
   const packages = groupPackages(family, groups, family === 'apt' ? OPTIONAL_APT : []);
+  const audio = groupPackages(family, ['audio']);
+  const pipewire = groupPackages(family, ['pipewire']);
+  const installed = (name: string) => {
+    const result = run(installedCheck(family, name));
+    return family === 'apt' ? (result.stdout ?? '').includes('install ok installed') : result.status === 0;
+  };
+  const wantsAudio = !pipewire.some(installed);
   const x264 = packagesFor(family, ['x264-dev'])[0];
   const install = async () => {
     const elevate = elevation(interactive(args));
@@ -162,9 +169,15 @@ function packageWork(groups: string[], args: Args): { manager: string; packages:
           `Enable it with ${elevate}dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm and run screen-relay install again.`);
       }
     }
-    await step('Installing system packages', 'Installed system packages', installCommand(family, packages, family === 'apt' ? `${elevate}env DEBIAN_FRONTEND=noninteractive ` : elevate), args);
+    const prefix = family === 'apt' ? `${elevate}env DEBIAN_FRONTEND=noninteractive ` : elevate;
+    await step('Installing system packages', 'Installed system packages', installCommand(family, packages, prefix), args);
+    if (wantsAudio) {
+      await step('Installing audio packages', 'Installed audio packages', installCommand(family, audio, prefix), args, false);
+    } else if (!args.json) {
+      process.stderr.write("Skipping PulseAudio: PipeWire provides this machine's audio server\n");
+    }
   };
-  return { manager: { apt: 'apt-get', dnf: 'dnf', pacman: 'pacman', apk: 'apk' }[family], packages, run: install };
+  return { manager: { apt: 'apt-get', dnf: 'dnf', pacman: 'pacman', apk: 'apk' }[family], packages: wantsAudio ? [...packages, ...audio] : packages, run: install };
 }
 
 /** Builds the engine from the source in this install in its own scratch directory, then replaces this version's earlier build. */

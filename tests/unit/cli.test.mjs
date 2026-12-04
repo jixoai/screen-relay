@@ -13,7 +13,7 @@ const directory = mkdtempSync(join(root, '.cli-test-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 const bundle = buildSync({
   stdin: {
-    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
+    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
     resolveDir: root,
   },
   bundle: true,
@@ -25,7 +25,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'parser.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { commands, parseCommand, Session, resolveBackend, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
+const { commands, parseCommand, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
 
 test('every metadata example parses through the command parser', () => {
   for (const [name, command] of Object.entries(commands)) {
@@ -546,6 +546,91 @@ test('piped help and errors contain no ANSI escape codes', () => {
     assert.ifError(result.error);
     assert.doesNotMatch(result.stdout + result.stderr, /\u001b\[/);
   }
+});
+
+test('startPulse waits for the native socket and fails when pulseaudio exits', { skip: process.platform !== 'linux' }, async () => {
+  const environment = pulseEnvironment('/tmp/relay-audio');
+  assert.equal(environment.PULSE_SERVER, 'unix:/tmp/relay-audio/native');
+  assert.equal(environment.PULSE_SINK, 'relay_speaker');
+  assert.equal(environment.PULSE_SOURCE, 'relay_mic');
+  assert.equal(environment.PULSE_COOKIE, '/tmp/relay-audio/cookie');
+  assert.ok(!('ALSA_CONFIG_PATH' in environment) || environment.ALSA_CONFIG_PATH === '/usr/share/alsa/alsa.conf:/tmp/relay-audio/asound.conf');
+
+  const bin = mkdtempSync(join(directory, 'pulse-bin-'));
+  const pulseaudio = join(bin, 'pulseaudio');
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  const start = (command, options) => spawn(command[0], command.slice(1), options);
+  const first = join(directory, 'pulse-first');
+  try {
+    writeFileSync(pulseaudio, `#!/usr/bin/env node
+import { createServer } from 'node:net';
+import { readFileSync } from 'node:fs';
+const file = process.argv[process.argv.indexOf('-F') + 1];
+const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
+const socket = /socket=(\\S+)/.exec(line)[1];
+createServer(() => {}).listen(socket);
+`, { mode: 0o755 });
+    const child = await startPulse(start, first);
+    assert.equal(child.exitCode, null);
+    assert.equal(statSync(join(first, 'native')).isSocket(), true);
+    assert.equal(readFileSync(join(first, 'pulse.pa'), 'utf8'), pulseScript(first));
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+
+    writeFileSync(pulseaudio, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    await assert.rejects(startPulse(start, join(directory, 'pulse-second')), (error) => error.reason === 'component_failed' && error.data.component === 'audio');
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('an attached session forwards audio flags but never starts the private daemon', { skip: process.platform !== 'linux' }, async () => {
+  const engine = join(directory, 'relay-engine');
+  const sessionDir = mkdtempSync(join(directory, 'audio-session-'));
+  writeFileSync(engine, `#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: x11');
+} else {
+  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
+`, { mode: 0o755 });
+  let session;
+  try {
+    const probe = createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = probe.address().port;
+    await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+    session = new Session({ command: 'up', json: true, name: 'audio', port, backend: 'x11', display: ':77', desktop: 'none',
+      'audio-output': 'auto', mic: 'off', 'echo-cancellation': false, 'noise-suppression': 'on',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const { args } = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8'));
+    assert.ok(args.includes('--audio-attached'));
+    for (const [flag, value] of [['--audio-output', 'auto'], ['--mic', 'off'], ['--echo-cancellation', 'off'], ['--noise-suppression', 'on']]) {
+      assert.equal(args[args.indexOf(flag) + 1], value, flag);
+    }
+    assert.equal(session.children.has('audio'), false);
+  } finally {
+    if (session) await session.cleanup();
+    rmSync(engine, { force: true });
+  }
+});
+
+test('checkChildren ignores an exited audio child but not the engine', { skip: process.platform !== 'linux' }, async () => {
+  const session = new Session({ command: 'up', json: true, name: 'children', port: 1, resolution: '1280x720', fps: 60, bitrateMin: 1, bitrateStart: 1, bitrateMax: 1 }, mkdtempSync(join(directory, 'children-')));
+  const finished = spawn('true', [], { stdio: 'ignore' });
+  await new Promise((resolve) => finished.once('exit', resolve));
+  session.children.set('audio', finished);
+  assert.doesNotThrow(() => session.checkChildren());
+  session.children.set('engine', finished);
+  assert.throws(() => session.checkChildren(), { reason: 'component_failed' });
 });
 
 test('--stdin reads a pipe that is still being written', async () => {
