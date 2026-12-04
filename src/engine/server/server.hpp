@@ -91,6 +91,8 @@ struct Server {
 #ifdef RELAY_RTC
   /** Explicit stage of an in-flight POST /rtc offer before promotion to an active session. */
   enum class RtcOfferStage : uint8_t { none, receiving_body, gathering };
+  /** Input lease of one RTC session; a released lease is never auto-assigned until the session reclaims it. */
+  enum class InputLease : uint8_t { idle, held, released };
   struct ActiveRtcSession {
     uint64_t session_id = 0;
     std::shared_ptr<RtcSession> session;
@@ -98,8 +100,10 @@ struct Server {
     uint64_t subscriber_id = 0;
     uint64_t grant_id = 0;
     bool can_input = false;
-    bool owns_input = false;
+    InputLease lease = InputLease::idle;
     bool can_receive_clipboard = false;
+    uint16_t audio_revision = 0;
+    uint8_t audio_flags = 0;
   };
   struct PendingRtcOffer {
     RtcOfferStage stage = RtcOfferStage::none;

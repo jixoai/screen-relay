@@ -78,7 +78,7 @@ Server::ViewerSlot* Server::slotFor(lws* wsi) {
 bool Server::holdsInput() const {
 #ifdef RELAY_RTC
   return control || input_viewer || std::any_of(rtc.active.begin(), rtc.active.end(),
-      [](const ActiveRtcSession& session) { return session.owns_input; });
+      [](const ActiveRtcSession& session) { return session.lease == InputLease::held; });
 #else
   return control || input_viewer;
 #endif
@@ -92,7 +92,7 @@ bool Server::ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const 
   }
 #ifdef RELAY_RTC
   if (control) return false;
-  for (const auto& active : rtc.active) if (active.sub == sub) return active.owns_input;
+  for (const auto& active : rtc.active) if (active.sub == sub) return active.lease == InputLease::held;
 #endif
   return false;
 }
@@ -104,7 +104,7 @@ uint64_t Server::inputOwnerId() const {
   }
 #ifdef RELAY_RTC
   if (control) return 0;
-  for (const auto& active : rtc.active) if (active.owns_input) return active.subscriber_id;
+  for (const auto& active : rtc.active) if (active.lease == InputLease::held) return active.subscriber_id;
 #endif
   return 0;
 }
@@ -134,7 +134,7 @@ ConnectionPlan Server::planConnection(Socket socket, bool grant) {
   for (const auto& active : rtc.active) {
     ++count;
     if (active.grant_id) ++grantCount;
-    if (active.owns_input) { rtc_owns_input = true; inputViewerHasGrant = active.grant_id != 0; }
+    if (active.lease == InputLease::held) { rtc_owns_input = true; inputViewerHasGrant = active.grant_id != 0; }
   }
   if (rtc.hasOffer() && rtcOfferSlots(planRtcAdmission(rtc.offer.grant_id))) {
     ++count;
@@ -176,7 +176,7 @@ void Server::closeActiveRtc(size_t index) {
   auto active = std::move(rtc.active[index]);
   rtc.active.erase(rtc.active.begin() + index);
   if (active.subscriber_id) hub.detach(active.subscriber_id);
-  if (active.owns_input) {
+  if (active.lease == InputLease::held) {
     release();
     if (input) input->cancel();
   }
@@ -193,9 +193,10 @@ void Server::assignRtcInput() {
     const auto now = Grants::Clock::now();
     for (int pass = 0; pass < 2 && !holdsInput(); ++pass) {
       for (auto it = rtc.active.rbegin(); it != rtc.active.rend(); ++it) {
-        if (!it->can_input || it->session->closed() || (it->grant_id && !grants.active(it->grant_id, now))) continue;
+        if (!it->can_input || it->lease == InputLease::released || it->session->closed() ||
+            (it->grant_id && !grants.active(it->grant_id, now))) continue;
         if ((it->grant_id != 0) != (pass == 1)) continue;
-        it->owns_input = true;
+        it->lease = InputLease::held;
         if (input) input->resetLocks();
         break;
       }
@@ -215,7 +216,7 @@ int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, boo
 #ifdef RELAY_RTC
     else {
       for (size_t i = 0; i < rtc.active.size(); ++i) {
-        if (rtc.active[i].owns_input) { closeActiveRtc(i); break; }
+        if (rtc.active[i].lease == InputLease::held) { closeActiveRtc(i); break; }
       }
     }
 #endif
@@ -1142,8 +1143,8 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
               const std::string code = grant_expired ? "unauthorized"
                                      : (!admission.allowed || generation_exhausted) ? "viewer_limit"
                                      : (error.empty() ? "rtc_failed" : error);
-              const unsigned status = grant_expired ? HTTP_STATUS_UNAUTHORIZED
-                                    : (!admission.allowed || generation_exhausted) ? HTTP_STATUS_SERVICE_UNAVAILABLE
+              const unsigned status = grant_expired ? unsigned(HTTP_STATUS_UNAUTHORIZED)
+                                    : (!admission.allowed || generation_exhausted) ? unsigned(HTTP_STATUS_SERVICE_UNAVAILABLE)
                                     : rtcOfferErrorStatus(code);
               const std::string body = "{\"error\":" + jsonString(code) + "}";
               response->image = new std::vector<uint8_t>(body.begin(), body.end());
@@ -1172,8 +1173,12 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
             sinks.clipboard = [weak_rtc](uint32_t generation) {
               if (auto locked = weak_rtc.lock()) locked->pushClipboardNotice(generation);
             };
+            sinks.audio = [weak_rtc](uint32_t, const AudioPacket& packet) {
+              if (auto locked = weak_rtc.lock()) locked->pushAudio(packet.frame);
+            };
             const SubscriberRole role = offer_can_input ? SubscriberRole::rtc : SubscriberRole::watch;
-            auto sub = s->hub.attach(role, ++s->nextGeneration, offer_grant_id == 0, std::move(sinks));
+            auto sub = s->hub.attach(role, ++s->nextGeneration, offer_grant_id == 0, std::move(sinks),
+                                     StreamHub::Tracks{true, finished->audioNegotiated() ? AudioFormat::opus : AudioFormat::none});
             if (!sub) {
               if (offer_grant_id != 0) s->grants.release(offer_grant_id);
               finished->close();
@@ -1207,7 +1212,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
               }
               const uint64_t session_id = ++s->rtc.next_session_id;
               s->rtc.active.push_back({session_id, std::move(finished), sub, sub->id, offer_grant_id,
-                                       offer_can_input, false, offer_grant_id == 0});
+                                       offer_can_input, Server::InputLease::idle, offer_grant_id == 0});
               s->assignRtcInput();
               response->rtc_session_id = session_id;
               response->image = new std::vector<uint8_t>(answer.begin(), answer.end());
@@ -1238,6 +1243,34 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         for (const auto& record : active.session->takeInput()) {
           if (s->ownsInput(active.sub) && s->input && s->input->pending() < max_queued_events) {
             s->input->apply(inputEvent(record.data()));
+          }
+        }
+        for (const auto& payload : active.session->takeMic()) {
+          if (s->ownsInput(active.sub)) s->hub.writeMic(active.sub, AudioFormat::opus, payload.data(), payload.size());
+        }
+        for (const auto& entry : active.session->takeTrackMasks()) {
+          if (entry.generation != active.sub->generation) continue;
+          TrackMask mask;
+          if (!trackMask(entry.mask, mask)) continue;
+          if (mask.video) s->hub.resumeVideo(active.sub); else s->hub.suspendVideo(active.sub);
+          s->hub.setAudioTrack(active.sub, mask.audio);
+          if (mask.release_input && active.lease == Server::InputLease::held) {
+            active.lease = Server::InputLease::released;
+            s->release();
+            if (s->input) s->input->cancel();
+          } else if (!mask.release_input && active.lease != Server::InputLease::held && !s->holdsInput() &&
+                     active.can_input) {
+            active.lease = Server::InputLease::held;
+            if (s->input) s->input->resetLocks();
+          }
+          s->syncInputOwner();
+        }
+        if (active.sub->audio_format != AudioFormat::none) {
+          const auto status = s->hub.audioStatus(active.sub);
+          if (status.revision != active.audio_revision || status.flags != active.audio_flags) {
+            active.session->pushAudioState(active.sub->generation, status.flags, status.revision);
+            active.audio_revision = status.revision;
+            active.audio_flags = status.flags;
           }
         }
       }

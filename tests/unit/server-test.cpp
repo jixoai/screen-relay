@@ -5,6 +5,9 @@
 #include "server/rtc.hpp"
 #include "server/wire.hpp"
 #include <libwebsockets.h>
+#ifdef RELAY_RTC
+#include <rtc/rtc.hpp>
+#endif
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -66,6 +70,73 @@ static bool engineConfig(const std::vector<std::string>& options, relay::Config&
   config = std::move(parsed);
   return true;
 }
+
+#ifdef RELAY_RTC
+namespace {
+using namespace relay;
+using OfferClock = std::chrono::steady_clock;
+
+/** One-shot flag with a bounded wait for cross-thread signalling. */
+struct Flag {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool raised = false;
+  void raise() {
+    std::lock_guard<std::mutex> lock(mutex);
+    raised = true;
+    cv.notify_all();
+  }
+  bool wait(std::chrono::seconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout, [this] { return raised; });
+  }
+};
+
+uint64_t offerNowUs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(OfferClock::now().time_since_epoch()).count());
+}
+
+/** Gathers a client offer and returns its SDP, or an empty string when gathering does not finish in time. */
+std::string gatherOffer(const std::shared_ptr<rtc::PeerConnection>& pc) {
+  pc->setLocalDescription();
+  const auto deadline = OfferClock::now() + std::chrono::seconds(5);
+  while (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete && OfferClock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto local = pc->localDescription();
+  if (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete || !local) return {};
+  return std::string(*local);
+}
+
+/** Starts the offer and polls the answer gate for up to five seconds. */
+bool settleAnswer(RtcSession& session, const std::string& offer, std::string& answer, std::string& error) {
+  session.startOffer(offer);
+  const auto deadline = OfferClock::now() + std::chrono::seconds(5);
+  while (OfferClock::now() < deadline) {
+    if (session.takeAnswer(answer, error)) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+/** The direction of the first audio media in an answer, or Unknown when the answer has none. */
+rtc::Description::Direction answerAudioDirection(const std::string& sdp) {
+  rtc::Description answer(sdp, rtc::Description::Type::Answer);
+  for (int i = 0; i < answer.mediaCount(); ++i) {
+    const auto entry = answer.media(i);
+    if (!std::holds_alternative<rtc::Description::Media*>(entry)) continue;
+    const auto* media = std::get<rtc::Description::Media*>(entry);
+    if (media && media->type() == "audio") return media->direction();
+  }
+  return rtc::Description::Direction::Unknown;
+}
+
+std::shared_ptr<RtcSession> makeRtcSession(bool can_send_input) {
+  RtcCallbacks callbacks;
+  return std::make_shared<RtcSession>(std::vector<IceServer>{}, can_send_input, false, std::move(callbacks));
+}
+}
+#endif
 
 int main() {
   using namespace relay;
@@ -620,6 +691,213 @@ int main() {
     assert(rtcOfferErrorStatus("no_answer") == HTTP_STATUS_SERVICE_UNAVAILABLE);
     assert(rtcOfferErrorStatus("rtc_timeout") == HTTP_STATUS_SERVICE_UNAVAILABLE);
   }
+#ifdef RELAY_RTC
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    rtc::Description::Audio audio("1", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111);
+    auto audio_track = pc->addTrack(audio); (void)audio_track;
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(true);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && error.empty());
+    assert(answerAudioDirection(answer) == rtc::Description::Direction::SendRecv);
+    assert(session->audioNegotiated() && session->micNegotiated());
+    session->close();
+  }
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    rtc::Description::Audio audio("1", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111);
+    auto audio_track = pc->addTrack(audio); (void)audio_track;
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(false);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && error.empty());
+    assert(answerAudioDirection(answer) == rtc::Description::Direction::SendOnly);
+    assert(session->audioNegotiated() && !session->micNegotiated());
+    session->close();
+  }
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    rtc::Description::Audio audio("1", rtc::Description::Direction::RecvOnly);
+    audio.addOpusCodec(111);
+    auto audio_track = pc->addTrack(audio); (void)audio_track;
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(true);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && error.empty());
+    assert(answerAudioDirection(answer) == rtc::Description::Direction::SendOnly);
+    assert(session->audioNegotiated() && !session->micNegotiated());
+    session->close();
+  }
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(true);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && error.empty());
+    assert(answerAudioDirection(answer) == rtc::Description::Direction::Unknown);
+    assert(!session->audioNegotiated() && !session->micNegotiated());
+    session->close();
+  }
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    constexpr uint32_t client_ssrc = 0x11112222;
+    rtc::Description::Audio audio("1", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111);
+    audio.addSSRC(client_ssrc, "client", "client-audio", "client-audio");
+    auto audio_track = pc->addTrack(audio);
+    auto client_config = std::make_shared<rtc::RtpPacketizationConfig>(client_ssrc, "client", 111, rtc::OpusRtpPacketizer::DefaultClockRate);
+    auto client_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(client_config);
+    client_packetizer->addToChain(std::make_shared<rtc::OpusRtpDepacketizer>());
+    audio_track->setMediaHandler(client_packetizer);
+
+    struct ReceivedFrames {
+      std::mutex mutex;
+      std::vector<uint32_t> timestamps;
+    };
+    auto received = std::make_shared<ReceivedFrames>();
+    audio_track->onFrame([received](rtc::binary data, rtc::FrameInfo info) {
+      (void)data;
+      std::lock_guard<std::mutex> lock(received->mutex);
+      received->timestamps.push_back(info.timestamp);
+    });
+
+    auto events = pc->createDataChannel("events");
+    struct ReceivedEvents {
+      std::mutex mutex;
+      std::vector<std::vector<uint8_t>> messages;
+    };
+    auto messages = std::make_shared<ReceivedEvents>();
+    events->onMessage([messages](rtc::message_variant message) {
+      const auto* bytes = std::get_if<rtc::binary>(&message);
+      if (!bytes) return;
+      std::vector<uint8_t> copied(bytes->size());
+      std::memcpy(copied.data(), bytes->data(), bytes->size());
+      std::lock_guard<std::mutex> lock(messages->mutex);
+      messages->messages.push_back(std::move(copied));
+    });
+
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(true);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && !answer.empty() && error.empty());
+    assert(session->audioNegotiated() && session->micNegotiated());
+
+    auto connected = std::make_shared<Flag>();
+    pc->onStateChange([connected](rtc::PeerConnection::State state) {
+      if (state == rtc::PeerConnection::State::Connected) connected->raise();
+    });
+    pc->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
+    const bool client_connected = connected->wait(std::chrono::seconds(10));
+    bool engine_connected = false;
+    const auto engine_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (!engine_connected && OfferClock::now() < engine_deadline) {
+      engine_connected = session->everConnected();
+      if (!engine_connected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!client_connected || !engine_connected) {
+      std::printf("RTC loopback: ICE could not connect on loopback, skipping media checks (engine %s)\n",
+                  rtcStateName(session->state()));
+    } else {
+      auto events_open = std::make_shared<Flag>();
+      if (events->isOpen()) events_open->raise();
+      else events->onOpen([events_open] { events_open->raise(); });
+      assert(events_open->wait(std::chrono::seconds(10)));
+
+      const std::vector<uint8_t> mic_payload = {0xf8, 0xff, 0xfe, 0x01};
+      for (int i = 0; i < 3; ++i) {
+        audio_track->sendFrame(reinterpret_cast<const std::byte*>(mic_payload.data()), mic_payload.size(),
+                               rtc::FrameInfo(uint32_t(i)));
+      }
+      bool mic_ok = false;
+      const auto mic_deadline = OfferClock::now() + std::chrono::seconds(10);
+      while (!mic_ok && OfferClock::now() < mic_deadline) {
+        for (const auto& payload : session->takeMic()) if (payload == mic_payload) mic_ok = true;
+        if (!mic_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      assert(mic_ok);
+
+      const uint64_t base = offerNowUs();
+      for (int i = 0; i < 12; ++i) {
+        auto frame = std::make_shared<AudioFrame>();
+        frame->capture_us = base + uint64_t(i) * 20000;
+        frame->opus = {0xf8, 0xff, 0xfe};
+        session->pushAudio(frame);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      std::vector<uint32_t> stamps;
+      const auto audio_deadline = OfferClock::now() + std::chrono::seconds(10);
+      while (stamps.size() < 5 && OfferClock::now() < audio_deadline) {
+        {
+          std::lock_guard<std::mutex> lock(received->mutex);
+          stamps = received->timestamps;
+        }
+        if (stamps.size() < 5) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      assert(stamps.size() >= 5);
+      for (size_t i = 1; i < 5; ++i) assert(stamps[i] - stamps[i - 1] == 960);
+
+      rtc::binary mask(21, std::byte{0});
+      mask[0] = std::byte{'N'};
+      mask[1] = std::byte{'S'};
+      mask[2] = std::byte{'L'};
+      mask[3] = std::byte{'1'};
+      mask[4] = std::byte{1};
+      mask[5] = std::byte{11};
+      mask[11] = std::byte{1};
+      mask[19] = std::byte{1};
+      mask[20] = std::byte{2};
+      events->send(mask);
+      bool mask_ok = false;
+      const auto mask_deadline = OfferClock::now() + std::chrono::seconds(10);
+      while (!mask_ok && OfferClock::now() < mask_deadline) {
+        for (const auto& entry : session->takeTrackMasks()) {
+          if (entry.generation == 1 && entry.mask == 2) mask_ok = true;
+        }
+        if (!mask_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      assert(mask_ok);
+
+      session->pushAudioState(7, 0x2b, 0x0102);
+      bool state_ok = false;
+      const auto state_deadline = OfferClock::now() + std::chrono::seconds(10);
+      while (!state_ok && OfferClock::now() < state_deadline) {
+        {
+          std::lock_guard<std::mutex> lock(messages->mutex);
+          for (const auto& message : messages->messages) {
+            if (message.size() == 23 && message[5] == 10 && message[20] == 0x2b &&
+                message[21] == 0x01 && message[22] == 0x02) state_ok = true;
+          }
+        }
+        if (!state_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      assert(state_ok);
+    }
+    session->close();
+  }
+#endif
 #ifndef RELAY_RTC
   {
     std::mutex mutex;
