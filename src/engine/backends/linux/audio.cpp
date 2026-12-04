@@ -156,6 +156,8 @@ class PulseBackend final : public AudioBackend {
   void openCapture();
   void closeCapture();
   void captureFailed(const std::string& reason);
+  void scheduleCaptureRetry();
+  void cancelCaptureRetry();
   void readCapture();
   void openMic();
   void closeMic();
@@ -166,11 +168,11 @@ class PulseBackend final : public AudioBackend {
   void fetchOutput(uint32_t index);
   void publishDemand();
   SourceOutput convert(const pa_source_output_info& info) const;
-  void reportError(const std::string& message);
 
   static void onContextState(pa_context* context, void* userdata);
   static void onStartupTimeout(pa_mainloop_api* api, pa_time_event* event, const struct timeval* tv, void* userdata);
   static void onRetryTimer(pa_mainloop_api* api, pa_time_event* event, const struct timeval* tv, void* userdata);
+  static void onCaptureRetry(pa_mainloop_api* api, pa_time_event* event, const struct timeval* tv, void* userdata);
   static void onCaptureReadable(pa_stream* stream, size_t nbytes, void* userdata);
   static void onCaptureStateChanged(pa_stream* stream, void* userdata);
   static void onMicStateChanged(pa_stream* stream, void* userdata);
@@ -203,6 +205,7 @@ class PulseBackend final : public AudioBackend {
   pa_stream* capture = nullptr;
   pa_stream* mic = nullptr;
   pa_time_event* retry = nullptr;
+  pa_time_event* capture_retry = nullptr;
   pa_time_event* deadline = nullptr;
   pa_time_event* shutdown_deadline = nullptr;
   ShutdownWait* shutdown_wait = nullptr;
@@ -354,6 +357,7 @@ void PulseBackend::becomeReady() {
 void PulseBackend::loseConnection() {
   if (link == Link::closing) return;
   const std::string reason = ctx ? pa_strerror(pa_context_errno(ctx)) : "the PulseAudio connection was lost";
+  cancelCaptureRetry();
   closeCapture();
   closeMic();
   if (ctx) {
@@ -408,6 +412,22 @@ void PulseBackend::cancelRetry() {
   retry = nullptr;
 }
 
+void PulseBackend::scheduleCaptureRetry() {
+  if (capture_retry || link == Link::closing) return;
+  pa_mainloop_api* api = pa_threaded_mainloop_get_api(loop);
+  struct timeval when;
+  pa_gettimeofday(&when);
+  pa_timeval_add(&when, reconnect_delay_usec);
+  capture_retry = api->time_new(api, &when, &PulseBackend::onCaptureRetry, this);
+  if (!capture_retry) logLine("cannot schedule a desktop audio capture retry");
+}
+
+void PulseBackend::cancelCaptureRetry() {
+  if (!capture_retry) return;
+  pa_threaded_mainloop_get_api(loop)->time_free(capture_retry);
+  capture_retry = nullptr;
+}
+
 void PulseBackend::armDeadline() {
   if (deadline) return;
   pa_mainloop_api* api = pa_threaded_mainloop_get_api(loop);
@@ -427,6 +447,7 @@ void PulseBackend::shutdown() {
   link = Link::closing;
   cancelDeadline();
   cancelRetry();
+  cancelCaptureRetry();
   closeCapture();
   closeMic();
   if (ctx) pa_context_set_subscribe_callback(ctx, nullptr, nullptr);
@@ -875,7 +896,8 @@ void PulseBackend::captureFailed(const std::string& reason) {
   AudioCapabilities next = currentCaps();
   next.output = false;
   publishCaps(next);
-  if (ctx && PA_CONTEXT_IS_GOOD(pa_context_get_state(ctx))) reportError(reason);
+  logLine(reason);
+  if (link == Link::ready && ctx && pa_context_get_state(ctx) == PA_CONTEXT_READY) scheduleCaptureRetry();
 }
 
 void PulseBackend::closeCapture() {
@@ -1102,12 +1124,6 @@ SourceOutput PulseBackend::convert(const pa_source_output_info& info) const {
   return stream;
 }
 
-void PulseBackend::reportError(const std::string& message) {
-  logLine(message);
-  const AudioErrorCallback callback = on_error;
-  if (callback) callback(message);
-}
-
 void PulseBackend::onContextState(pa_context* context, void* userdata) {
   auto* backend = static_cast<PulseBackend*>(userdata);
   if (backend->ctx != context) return;
@@ -1141,6 +1157,15 @@ void PulseBackend::onRetryTimer(pa_mainloop_api* api, pa_time_event* event, cons
   api->time_free(event);
   backend->retry = nullptr;
   backend->openConnection();
+}
+
+void PulseBackend::onCaptureRetry(pa_mainloop_api* api, pa_time_event* event, const struct timeval*, void* userdata) {
+  auto* backend = static_cast<PulseBackend*>(userdata);
+  api->time_free(event);
+  backend->capture_retry = nullptr;
+  if (backend->link != Link::ready || !backend->ctx || pa_context_get_state(backend->ctx) != PA_CONTEXT_READY) return;
+  if (backend->capture || backend->capture_source.empty()) return;
+  backend->openCapture();
 }
 
 }
