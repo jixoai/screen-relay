@@ -163,6 +163,14 @@ When a grant is revoked or expires, the engine closes the connections opened wit
 
 A custom client sends the grant's `token` as `bearer.TOKEN` on a WebSocket and as `Authorization: Bearer TOKEN` on a WebRTC HTTP request. The [protocol](https://github.com/vercel-labs/screen-relay/blob/main/PROTOCOL.md#grants) lists the WebSocket and WebRTC access each scope has.
 
+## Audio
+
+Every viewer hears the session's desktop audio, whether it connects with the session token, a `control` grant, or a `watch` grant. Only the viewer or client that holds input can send microphone audio. A `watch` grant never sends it, and a `control` grant sends it only while it holds control. Releasing control, losing it to **Take control**, or disconnecting stops the microphone at once.
+
+The browser can use the microphone only on a secure context: an `https://` page, or one served from `localhost` or `127.0.0.1`. Open the viewer over HTTPS for remote microphone use.
+
+An audio tap opened from the SDK or CLI, with `connect({ audio: true })`, `recordAudio`, `injectAudio`, `screen-relay audio record`, or `screen-relay audio inject`, uses one of the session's four stream slots. The SDK audio sessions and helpers, and the CLI audio commands, use Node's WebSocket, which does not accept the `ca`, `certificate`, or `connect` options, so they reject them with `invalid_option`. Use them over loopback HTTP, or an HTTPS origin whose certificate the system trusts. They cannot connect to a session started with `--tls-cert`, or to a non-loopback `--bind` reached through `connect`.
+
 ## Control a session from your laptop
 
 1. On your laptop, install the CLI. It needs Node 22 or newer and runs on any OS:

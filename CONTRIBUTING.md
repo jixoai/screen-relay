@@ -184,6 +184,8 @@ npm test             # TypeScript unit tests
 
 `make test-encoder-state` checks the encoder state machine and `make test-stream-hub` checks the shared pipeline and subscriber flow.
 
+The engine links `libopus` by default and `libpulse` on Linux. `make RELAY_AUDIO=0` builds without audio, and `BUILD_OPTIONS` records `AUDIO=1` or `AUDIO=0`. `packages.tsv` lists the audio development packages. `make test-audio-hub` checks the audio hub.
+
 `make RTC=1` defines `-DRELAY_RTC` and links `libdatachannel`, using its pkg-config file or a Homebrew install under `/opt/homebrew`. Without it, `GET /rtc/config` reports `enabled: false` and the viewer stays on the WebSocket stream. With it, `#transport=auto`, the default, starts on the WebSocket stream and upgrades to WebRTC in the background once ICE succeeds. `#transport=rtc` adds a WebSocket fallback, `#transport=rtc-only` drops it, and `#transport=ws` skips WebRTC.
 
 On Windows, build with [MSYS2](https://www.msys2.org/) in the UCRT64 environment, where `make` selects the `windows` backend:
