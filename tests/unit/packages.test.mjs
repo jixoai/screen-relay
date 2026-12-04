@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { after, test } from 'node:test';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -30,7 +30,7 @@ const setupBundle = buildSync({
 });
 const setupPath = join(directory, 'setup.mjs');
 writeFileSync(setupPath, setupBundle.outputFiles[0].contents);
-const { audioAction } = await import(pathToFileURL(setupPath).href);
+const { audioAction, optionalAudio } = await import(pathToFileURL(setupPath).href);
 
 test('detectFamily maps os-release ID and ID_LIKE to a package family', () => {
   const cases = [
@@ -66,12 +66,12 @@ test('packagesFor resolves the audio and pipewire names on every family', () => 
 });
 
 test('audioSetup reports present, an install, or PipeWire on every family', () => {
-  assert.equal(audioSetup('apt', true, () => false), 'present');
-  assert.equal(audioSetup('apt', false, () => false), 'install');
-  assert.equal(audioSetup('apt', false, (name) => name === 'pipewire-pulse'), 'pipewire');
-  assert.equal(audioSetup('dnf', false, (name) => name === 'pipewire-pulseaudio'), 'pipewire');
-  assert.equal(audioSetup('pacman', false, (name) => name === 'pipewire-pulse'), 'pipewire');
-  assert.equal(audioSetup('apk', false, (name) => name === 'pipewire-pulse'), 'pipewire');
+  assert.equal(audioSetup('apt', true, true, () => false), 'present');
+  assert.equal(audioSetup('apt', true, false, () => false), 'install');
+  assert.equal(audioSetup('apt', false, false, (name) => name === 'pipewire-pulse'), 'pipewire');
+  assert.equal(audioSetup('dnf', false, false, (name) => name === 'pipewire-pulseaudio'), 'pipewire');
+  assert.equal(audioSetup('pacman', false, false, (name) => name === 'pipewire-pulse'), 'pipewire');
+  assert.equal(audioSetup('apk', false, false, (name) => name === 'pipewire-pulse'), 'pipewire');
 });
 
 test('audioAction decides when install and up touch audio', () => {
@@ -82,6 +82,21 @@ test('audioAction decides when install and up touch audio', () => {
   assert.equal(audioAction('needs-packages', 'install', 'up', true), 'install');
   assert.equal(audioAction('needs-build', 'present', 'up', false), 'none');
   assert.equal(audioAction('needs-build', 'unsupported', 'install', true), 'none');
+});
+
+const supportedLinux = process.platform === 'linux' && detectFamily(readFileSync('/etc/os-release', 'utf8')) !== undefined;
+
+test('optionalAudio warns instead of throwing when elevation is forbidden', { skip: !supportedLinux || process.getuid?.() === 0 }, async () => {
+  const empty = mkdtempSync(join(root, 'build', 'empty-path-'));
+  const path = process.env.PATH;
+  process.env.PATH = empty;
+  try {
+    assert.equal(await optionalAudio({ state: 'ready', audio: 'install' }, 'install', { yes: true, json: true }), false);
+  } finally {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+    rmSync(empty, { recursive: true, force: true });
+  }
 });
 
 test('installedCheck returns the per-family probe argv', () => {

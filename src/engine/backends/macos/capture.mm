@@ -178,9 +178,25 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
   }
   std::shared_ptr<CaptureState> state;
  private:
-  /// Builds a stream with desktop audio only when requested, retrying once without audio after an audio failure.
+  /// Builds the stream, and when desktop audio was requested, retries once screen-only after any startup failure.
   void startStream(bool audio) {
     std::lock_guard<std::recursive_mutex> lock(stream_mutex);
+    if (!audio) {
+      openStream(false);
+      return;
+    }
+    try {
+      openStream(true);
+    } catch (const std::exception& error) {
+      const std::string reason = error.what();
+      stopStream();
+      openStream(false);
+      recordAudioFailure(reason);
+      setAudioSupport(AudioSupport::unavailable);
+    }
+  }
+  /// Creates and starts one stream, with desktop audio only when requested, and throws on any failure.
+  void openStream(bool audio) {
     @autoreleasepool {
       auto contentResult = std::make_shared<ContentResult>();
       [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
@@ -224,21 +240,13 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       NSError* outputError = nil;
       if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError])
         throw std::runtime_error(errorMessage(outputError, "Adding screen capture output"));
-      std::string audio_output_error;
       if (audio) {
         if (@available(macOS 13.0, *)) {
           audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
           NSError* audioError = nil;
           if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
-            audio_output_error = errorMessage(audioError, "Adding desktop audio output");
+            throw std::runtime_error(errorMessage(audioError, "Adding desktop audio output"));
         }
-      }
-      if (!audio_output_error.empty()) {
-        recordAudioFailure(audio_output_error);
-        setAudioSupport(AudioSupport::unavailable);
-        stopStream();
-        startStream(false);
-        return;
       }
       auto result = std::make_shared<StartResult>();
       SCStream* starting = stream;
@@ -259,16 +267,8 @@ class SharedCapture final : public std::enable_shared_from_this<SharedCapture> {
       }
       NSError* startError = result->error;
       startLock.unlock();
-      if (startError) {
-        if (audio && audioFailure(startError)) {
-          recordAudioFailure(errorMessage(startError, "Starting desktop audio capture"));
-          setAudioSupport(AudioSupport::unavailable);
-          stopStream();
-          startStream(false);
-          return;
-        }
-        throw std::runtime_error(errorMessage(startError, "Starting screen capture"));
-      }
+      if (startError)
+        throw std::runtime_error(errorMessage(startError, audio && audioFailure(startError) ? "Starting desktop audio capture" : "Starting screen capture"));
       started = true;
       if (audio) setAudioSupport(AudioSupport::working);
       timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);

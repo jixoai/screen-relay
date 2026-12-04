@@ -7,7 +7,7 @@ import { BACKENDS, loadConfig } from '../config.js';
 import { interactive } from '../mode.js';
 import { count, duration, emit, Failure, nextStep, printWarning, quote, receipt, row } from '../output.js';
 import { theme } from '../theme.js';
-import { engineDirectory, isLinux, LAUNCHER_DIR, requireHost, run, which, type HostArgs } from './common.js';
+import { engineDirectory, isLinux, LAUNCHER_DIR, pulsePlugin, requireHost, run, which, type HostArgs } from './common.js';
 import { audioSetup, detectFamily, groupPackages, installCommand, installedCheck, packagesFor, provides, type AudioSetup, type Family } from './packages.js';
 import { claimLock, lockOwnerAlive } from './state.js';
 import { compiledBackends, findEngine, requestedBackend, sessionNeeds } from './supervisor.js';
@@ -68,7 +68,7 @@ function installedProbe(family: Family): (name: string) => boolean {
 /** What this host needs for audio beyond the required setup; never part of whether the required setup can run. */
 function hostAudio(): Plan['audio'] {
   const family = linuxFamily();
-  return family === undefined ? 'unsupported' : audioSetup(family, which('pulseaudio') !== undefined, installedProbe(family));
+  return family === undefined ? 'unsupported' : audioSetup(family, which('pulseaudio') !== undefined, pulsePlugin() !== null, installedProbe(family));
 }
 
 /** Decides what this machine still needs before it can run the requested backends. The engine is built with every compiled backend, but the desktop packages follow only the requested ones. */
@@ -282,8 +282,13 @@ async function answer<T>(prompt: Promise<T | symbol>): Promise<T> {
   return value as T;
 }
 
-/** Runs the optional audio step when the action allows it, and says whether it installed anything. */
-async function optionalAudio(plan: Plan, context: 'install' | 'up', args: Args): Promise<boolean> {
+/** Whether setup stopped because the user canceled it or the caller aborted it. */
+function canceled(error: unknown, args: Args): boolean {
+  return Boolean(args.signal?.aborted) || (error instanceof Error && error.name === 'AbortError') || (error instanceof Failure && error.reason === 'canceled');
+}
+
+/** Runs the optional audio step when the action allows it, and says whether it installed anything; a failure to elevate or install only warns. */
+export async function optionalAudio(plan: Plan, context: 'install' | 'up', args: Args): Promise<boolean> {
   const action = audioAction(plan.state, plan.audio, context, Boolean(args.yes));
   if (action === 'skip-pipewire') {
     if (!args.json) process.stderr.write(PIPEWIRE_AUDIO);
@@ -296,8 +301,14 @@ async function optionalAudio(plan: Plan, context: 'install' | 'up', args: Args):
   }
   const family = linuxFamily();
   if (family === undefined) return false;
-  await installAudio(family, args, packagePrefix(family, args));
-  return true;
+  try {
+    await installAudio(family, args, packagePrefix(family, args));
+    return true;
+  } catch (error) {
+    if (canceled(error, args)) throw error;
+    printWarning(`Skipping PulseAudio: ${error instanceof Error ? error.message : String(error)}`, args);
+    return false;
+  }
 }
 
 /** Installs what the plan says is missing, asking first when packages need installing. */

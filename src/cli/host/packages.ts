@@ -88,9 +88,9 @@ export function installedCheck(family: Family, name: string): string[] {
 
 export type AudioSetup = 'present' | 'install' | 'pipewire';
 
-/** How this host gets its audio server: PulseAudio already installed, PipeWire covering it, or an install still needed. */
-export function audioSetup(family: Family, pulseaudio: boolean, installed: (name: string) => boolean): AudioSetup {
-  if (pulseaudio) return 'present';
+/** How this host gets its audio server: PulseAudio installed with its ALSA plugin, PipeWire covering it, or an install still needed. */
+export function audioSetup(family: Family, pulseaudio: boolean, plugin: boolean, installed: (name: string) => boolean): AudioSetup {
+  if (pulseaudio && plugin) return 'present';
   if (groupPackages(family, ['pipewire']).some(installed)) return 'pipewire';
   return 'install';
 }
