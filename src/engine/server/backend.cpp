@@ -1,4 +1,15 @@
 #include "backend.hpp"
+#ifdef RELAY_AUDIO
+#if defined(RELAY_BACKEND_x11) || defined(RELAY_BACKEND_wayland)
+#include "backends/linux/audio.hpp"
+#endif
+#ifdef RELAY_BACKEND_macos
+#include "backends/macos/audio.hpp"
+#endif
+#ifdef RELAY_BACKEND_windows
+#include "backends/windows/audio.hpp"
+#endif
+#endif
 #include <stdexcept>
 
 namespace relay {
@@ -38,16 +49,40 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 namespace {
 const Backend backends[] = {
 #ifdef RELAY_BACKEND_x11
-  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard, nullptr},
+  {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard,
+#ifdef RELAY_AUDIO
+   linux_audio::makeAudioBackend
+#else
+   nullptr
+#endif
+  },
 #endif
 #ifdef RELAY_BACKEND_wayland
-  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard, nullptr},
+  {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard,
+#ifdef RELAY_AUDIO
+   linux_audio::makeAudioBackend
+#else
+   nullptr
+#endif
+  },
 #endif
 #ifdef RELAY_BACKEND_windows
-  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard, nullptr},
+  {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard,
+#ifdef RELAY_AUDIO
+   windows::makeAudioBackend
+#else
+   nullptr
+#endif
+  },
 #endif
 #ifdef RELAY_BACKEND_macos
-  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard, nullptr},
+  {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard,
+#ifdef RELAY_AUDIO
+   macos::makeAudioBackend
+#else
+   nullptr
+#endif
+  },
 #endif
 };
 }
