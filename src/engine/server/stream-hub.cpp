@@ -860,7 +860,7 @@ void StreamHub::reconcileAudioOutput() {
           [this](const int16_t* pcm, size_t frames, uint64_t capture_us) { onAudio(pcm, frames, capture_us); },
           [this](const std::string& message) { onAudioError(message); })) return;
   std::lock_guard<std::mutex> lock(mutex_);
-  failAudioLocked("audio output failed to start");
+  if (audio_state_ != HubState::failed) failAudioLocked("audio output failed to start");
 }
 
 void StreamHub::onAudio(const int16_t* interleaved_stereo, size_t frames, uint64_t capture_us) {

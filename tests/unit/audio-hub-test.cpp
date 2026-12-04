@@ -65,6 +65,7 @@ std::vector<std::shared_ptr<const relay::AudioFrame>> feed(relay::AudioPipeline&
 struct FakeAudioState {
   relay::AudioCapabilities caps;
   bool start_output_result = true;
+  std::string start_output_error;
   relay::AudioOutputCallback on_pcm;
   relay::AudioErrorCallback on_error;
   relay::MicDemandCallback on_demand;
@@ -85,6 +86,7 @@ class FakeAudioBackend final : public relay::AudioBackend {
     ++state_->start_outputs;
     state_->on_pcm = std::move(on_pcm);
     state_->on_error = std::move(on_error);
+    if (!state_->start_output_error.empty() && state_->on_error) state_->on_error(state_->start_output_error);
     return state_->start_output_result;
   }
   void stopOutput() override { ++state_->stop_outputs; }
@@ -251,6 +253,19 @@ void hubTests() {
     require(error == "no audio backend", "null backend must report 'no audio backend'");
   }
 
+#ifndef RELAY_AUDIO
+  {
+    TestHub h;
+    h.start();
+    auto audio = std::make_shared<FakeAudioState>();
+    audio->caps.output = true;
+    std::string error;
+    require(!h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error),
+            "startAudio must fail when RELAY_AUDIO=0");
+    require(error == "audio is disabled in this build", "disabled build error mismatch");
+    require(h.hub->audioState() == HubState::stopped, "disabled build must keep audio stopped");
+  }
+#else
   {
     TestHub h;
     h.start();
@@ -428,6 +443,22 @@ void hubTests() {
     require(h.hub->audioState() == HubState::failed, "a failed startOutput must enter failed");
     require(h.hub->audioError() == "audio output failed to start", "startOutput failure message mismatch");
     require(h.hub->state() == HubState::streaming, "video must be unaffected by an audio start failure");
+  }
+
+  {
+    TestHub h;
+    h.start();
+    auto audio = std::make_shared<FakeAudioState>();
+    audio->caps.output = true;
+    audio->start_output_result = false;
+    audio->start_output_error = "device busy";
+    std::string error;
+    require(h.hub->startAudio(std::make_unique<FakeAudioBackend>(audio), error),
+            "startAudio must succeed before startOutput reports a specific error");
+    auto audio_sub = h.hub->attach(SubscriberRole::watch, 21, false, {}, StreamHub::Tracks{false, AudioFormat::pcm});
+    require(audio_sub != nullptr, "audio subscriber attach failed");
+    require(h.hub->audioState() == HubState::failed, "startOutput error must enter failed");
+    require(h.hub->audioError() == "device busy", "specific startOutput error reason must be preserved");
   }
 
   {
@@ -632,6 +663,7 @@ void hubTests() {
     require(h.hub->popAudio(sub, capture, packet, more), "a waiting subscriber must receive audio after recovery");
     require(packet.frame && !packet.frame->pcm.empty(), "the recovered packet must carry PCM");
   }
+#endif
 }
 }  // namespace
 
