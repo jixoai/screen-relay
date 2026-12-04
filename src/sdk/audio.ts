@@ -1,5 +1,5 @@
-import { RelayError, networkError, encodeInput, encodeAudioMic, parseMessage, streamPath, type InputEvent, type Message } from '../protocol/index.js';
-import { closeError, openSocket, type SocketEndpoint } from './socket.js';
+import { RelayError, networkError, encodeInput, encodeAudioMic, streamPath, type InputEvent, type Message } from '../protocol/index.js';
+import { closeError, decodeMessage, openSocket, type SocketEndpoint } from './socket.js';
 
 export const SAMPLE_RATE = 48000;
 export const MAX_RECORD_MS = 600000;
@@ -155,7 +155,7 @@ export class AudioLink {
   }
 
   private send(bytes: Uint8Array): void {
-    try { this.socket.send(Buffer.from(bytes)); }
+    try { this.socket.send(bytes as Uint8Array<ArrayBuffer>); }
     catch (error) {
       this.finish(new RelayError('disconnected', 'Audio connection failed'));
       throw networkError(error);
@@ -173,8 +173,7 @@ export class AudioLink {
     if (this.phase.name === 'closed') return;
     let message: Message;
     try {
-      if (!(data instanceof ArrayBuffer)) throw new Error('Non-binary message');
-      message = parseMessage(data);
+      message = decodeMessage(data);
     } catch (error) {
       this.finish(new RelayError('protocol_error', error instanceof Error ? error.message : String(error)));
       return;

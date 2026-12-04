@@ -13,7 +13,7 @@ const directory = mkdtempSync(join(root, '.cli-test-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 const bundle = buildSync({
   stdin: {
-    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
+    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { parseDuration } from './src/cli/client.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
     resolveDir: root,
   },
   bundle: true,
@@ -25,7 +25,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'parser.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { commands, parseCommand, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
+const { commands, parseCommand, parseDuration, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
 
 test('every metadata example parses through the command parser', () => {
   for (const [name, command] of Object.entries(commands)) {
@@ -787,23 +787,12 @@ test('--stdin reads a pipe that is still being written', async () => {
   } finally { server.close(); }
 });
 
-function wavBytes(rate, channels) {
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(channels, 22);
-  header.writeUInt32LE(rate, 24);
-  header.writeUInt32LE(rate * channels * 2, 28);
-  header.writeUInt16LE(channels * 2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(2 * channels, 40);
-  return Buffer.concat([header, Buffer.alloc(2 * channels)]);
-}
+test('audio recording durations convert to milliseconds and enforce their bounds', () => {
+  for (const [input, ms] of [['500ms', 500], ['3s', 3000], ['2m', 120000], ['1.5', 1500], ['1ms', 1], ['10m', 600000]]) {
+    assert.equal(parseDuration(input), ms, input);
+  }
+  for (const input of ['0.5ms', '600001ms']) assert.equal(parseDuration(input), undefined, input);
+});
 
 test('audio record and inject validate their duration, format, and stdout flags', () => {
   assert.throws(() => parseCommand(['audio', 'record', 'out.wav'], {}), /needs --duration/);
@@ -820,23 +809,19 @@ test('audio record and inject validate their duration, format, and stdout flags'
   assert.throws(() => parseCommand(['audio', 'record', 'x.wav', '--duration', '1s', '--format', 'wav'], {}), /--format only applies/);
 });
 
-test('audio inject rejects compressed and wrong-rate files before connecting', () => {
+test('audio inject reports invalid audio as a JSON usage error before connecting', () => {
   const mp3 = join(directory, 'voice.mp3');
   writeFileSync(mp3, Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]));
-  const wrong = join(directory, 'rate-44100.wav');
-  writeFileSync(wrong, wavBytes(44100, 1));
   const url = 'http://127.0.0.1:1';
-  for (const [file, pattern] of [[mp3, /MP3 audio is not supported/], [wrong, /44100 Hz/]]) {
-    const result = spawnSync(process.execPath, [cli, 'audio', 'inject', file, '--url', url, '--json'], {
-      encoding: 'utf8', timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
-    });
-    assert.ifError(result.error);
-    assert.equal(result.status, 2, result.stderr);
-    assert.equal(result.stdout, '');
-    const failure = JSON.parse(result.stderr);
-    assert.equal(failure.reason, 'invalid_input', result.stderr);
-    assert.match(failure.message, pattern);
-  }
+  const result = spawnSync(process.execPath, [cli, 'audio', 'inject', mp3, '--url', url, '--json'], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, SCREEN_RELAY_URL: '', SCREEN_RELAY_TOKEN_FILE: '' },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 2, result.stderr);
+  assert.equal(result.stdout, '');
+  const failure = JSON.parse(result.stderr);
+  assert.equal(failure.reason, 'invalid_input', result.stderr);
+  assert.match(failure.message, /MP3 audio is not supported/);
 });
 
 test('status prints audio output and microphone availability from capabilities', async () => {

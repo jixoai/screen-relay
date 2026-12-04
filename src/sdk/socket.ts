@@ -1,4 +1,4 @@
-import { RelayError, socketTarget, CLOSE_BUSY, CLOSE_TAKEN } from '../protocol/index.js';
+import { RelayError, parseMessage, socketTarget, CLOSE_BUSY, CLOSE_TAKEN, type Message } from '../protocol/index.js';
 
 /** The engine origin, token, and limits a WebSocket session connects with. */
 export interface SocketEndpoint { base: URL; token?: string; timeout: number; signal?: AbortSignal; ca?: string; certificate?: string; connect?: string }
@@ -12,6 +12,11 @@ export function openSocket(endpoint: SocketEndpoint, path: string, label: 'Contr
   const socket = new WebSocket(url, protocols);
   socket.binaryType = 'arraybuffer';
   return socket;
+}
+
+export function decodeMessage(data: unknown): Message {
+  if (!(data instanceof ArrayBuffer)) throw new Error('Non-binary message');
+  return parseMessage(data);
 }
 
 /** Maps a WebSocket close code to the error that ends the session. */

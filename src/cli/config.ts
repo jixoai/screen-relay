@@ -260,12 +260,6 @@ export function backendValue(value: unknown, path: string): (typeof BACKENDS)[nu
   return backend;
 }
 
-function compositorValue(value: unknown, path: string): (typeof COMPOSITORS)[number] {
-  const compositor = COMPOSITORS.find((candidate) => candidate === value);
-  if (!compositor) wrong(path, value, COMPOSITORS.join(' or '));
-  return compositor;
-}
-
 function choiceValue<Allowed extends readonly string[]>(allowed: Allowed): (value: unknown, path: string) => Allowed[number] {
   return (value, path) => {
     const match = allowed.find((candidate) => candidate === value);
@@ -344,7 +338,7 @@ function checkBitrateOrder(settings: ConfigSettings): void {
 type Validator = (value: unknown, path: string) => unknown;
 const validators = {
   'display.resolution': resolution,
-  'display.compositor': compositorValue,
+  'display.compositor': choiceValue(COMPOSITORS),
   'stream.fps': (value, path) => integer(value, path, 10, 240),
   'stream.encoder': (value, path) => {
     const name = textValue(value, path);

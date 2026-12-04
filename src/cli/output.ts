@@ -80,7 +80,7 @@ export function audioRows(capabilities: Record<string, any> | undefined, args: O
   if (!capabilities) return [];
   const info = capabilities.audio_info;
   const output = info ? Boolean(info.output) : Boolean(capabilities.audio);
-  const microphone = info ? Boolean(info.microphone) : false;
+  const microphone = Boolean(info?.microphone);
   return [row('Audio output', output ? 'available' : 'unavailable', args), row('Microphone', microphone ? 'available' : 'unavailable', args)];
 }
 

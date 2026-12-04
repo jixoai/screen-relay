@@ -203,10 +203,15 @@ export const commands: Record<string, Command> = {
       'inject takes 16-bit PCM WAV at 48000 Hz, mono or stereo, or raw mono 48 kHz PCM with --format pcm-s16le. Convert other files first, for example with ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav.',
       'Use - to write WAV to stdout (record) or read from stdin (inject). WAV stdout cannot be combined with --json.',
     ],
-    validate: (args) => args.action === 'record' && args.duration === undefined ? 'screen-relay audio record needs --duration'
-      : args.action === 'record' && args.format !== undefined ? '--format only applies to screen-relay audio inject'
-      : args.action === 'record' && args.file === '-' && args.json ? 'WAV stdout cannot be combined with --json'
-      : args.action === 'inject' && args.duration !== undefined ? '--duration only applies to screen-relay audio record' : undefined,
+    validate(args) {
+      if (args.action === 'record') {
+        if (args.duration === undefined) return 'screen-relay audio record needs --duration';
+        if (args.format !== undefined) return '--format only applies to screen-relay audio inject';
+        if (args.file === '-' && args.json) return 'WAV stdout cannot be combined with --json';
+      }
+      if (args.action === 'inject' && args.duration !== undefined) return '--duration only applies to screen-relay audio record';
+      return undefined;
+    },
     run: cmdAudio,
   },
   skills: {

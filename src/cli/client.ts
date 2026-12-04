@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createClient, RelayError, type Client } from '../sdk/index.js';
+import { MAX_RECORD_MS, SAMPLE_RATE } from '../sdk/audio.js';
 import { MAX_INPUT_BATCH, isLoopback, validToken } from '../protocol/index.js';
 import { DEFAULT_PORT } from './host/common.js';
 import { connectHost } from './host/supervisor.js';
@@ -118,13 +119,17 @@ async function withClient<Result>(args: Args, action: (client: Client) => Promis
   catch (error) { throw clientFailure(error, target); }
 }
 
-/** The text argument, or all of stdin read as a stream, since a synchronous read of a pipe can fail before the writer finishes. */
+/** Reads all of stdin as a stream so piped input can finish writing. */
+async function readStdin(): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}
+
 async function textArgument(args: Args, value: unknown): Promise<string> {
   if (Boolean(args.stdin) === (value !== undefined)) throw new Failure('invalid_input', 'Give the argument or --stdin, not both or neither');
   if (!args.stdin) return String(value);
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString('utf8');
+  return (await readStdin()).toString('utf8');
 }
 
 function number(value: string): string {
@@ -223,12 +228,11 @@ export async function cmdClipboard(args: Args): Promise<number> {
   return 0;
 }
 
-/** Parses `500ms`, `3s`, `2m`, or a bare number of seconds into milliseconds, or returns undefined outside 1 ms to 10 minutes. */
 export function parseDuration(value: unknown): number | undefined {
   const match = typeof value === 'string' ? /^(\d+(?:\.\d+)?)(ms|s|m)?$/.exec(value) : null;
   if (!match) return undefined;
   const ms = Number(match[1]) * (match[2] === 'ms' ? 1 : match[2] === 'm' ? 60000 : 1000);
-  if (!Number.isFinite(ms) || ms < 1 || ms > 600000) return undefined;
+  if (!Number.isFinite(ms) || ms < 1 || ms > MAX_RECORD_MS) return undefined;
   return Math.round(ms);
 }
 
@@ -249,17 +253,13 @@ export async function cmdAudio(args: Args): Promise<number> {
     try { writeFileSync(file, wav); }
     catch (error) { throw new Failure('invalid_input', `Cannot write ${file}: ${detail(error)}`, 'Check the path.'); }
     const path = resolve(file);
-    emit(args, { audio: { path, bytes: wav.length, durationMs, sampleRate: 48000, channels: 2 }, outcome: 'recorded' },
+    emit(args, { audio: { path, bytes: wav.length, durationMs, sampleRate: SAMPLE_RATE, channels: 2 }, outcome: 'recorded' },
       [receipt('Recorded', path, args), row('Duration', duration(durationMs / 1000), args), row('Size', size(wav.length))].join('\n'), { identifier: path });
     return 0;
   }
   let data: Uint8Array;
   try {
-    if (file === '-') {
-      const chunks: Buffer[] = [];
-      for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-      data = Buffer.concat(chunks);
-    } else data = readFileSync(file);
+    data = file === '-' ? await readStdin() : readFileSync(file);
   } catch (error) { throw new Failure('invalid_input', `Cannot read ${file}: ${detail(error)}`, 'Check the path.'); }
   const format = args.format === 'wav' || args.format === 'pcm-s16le' ? args.format : file.toLowerCase().endsWith('.wav') ? 'wav' : undefined;
   const result = await withClient(args, (client) => client.injectAudio(data, { format, signal: args.signal }), target);
@@ -273,8 +273,7 @@ export async function cmdRemoteStatus(args: Args): Promise<number> {
   const client = open(target);
   let capabilities: Awaited<ReturnType<Client['capabilities']>>, metrics: Awaited<ReturnType<Client['status']>>;
   try {
-    capabilities = await client.capabilities();
-    metrics = await client.status();
+    [capabilities, metrics] = await Promise.all([client.capabilities(), client.status()]);
   } catch (error) { throw clientFailure(error, target); }
   emit(args, { session: { url: target.url, state: 'ready', capabilities, metrics } },
     [row('URL', target.url), row('State', 'ready'), row('Backend', capabilities.backend), row('Resolution', `${capabilities.width}x${capabilities.height}`), row('Frames encoded', metrics.frames_encoded), ...audioRows(capabilities, args)].join('\n'));

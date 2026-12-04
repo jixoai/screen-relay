@@ -3,10 +3,10 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { plan, type Plan } from './transport.js';
 import { AudioLink, MAX_RECORD_MS, decodeAudio, monoDurationMs, play, record, type AudioStream } from './audio.js';
-import { closeError, openSocket } from './socket.js';
+import { closeError, decodeMessage, openSocket } from './socket.js';
 import {
   RelayError, networkError, responseError, baseUrl, integer, encodeInput, encodeInputBatch, comboEvents, textEvents,
-  batches, parseMessage, MAX_CLIPBOARD_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PENDING,
+  batches, MAX_CLIPBOARD_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PENDING,
   type InputEvent,
 } from '../protocol/index.js';
 
@@ -63,14 +63,7 @@ export interface Session {
   close(): void;
 }
 /** An audio session from `connect({ audio: true })`. Unless it is view-only, it owns input, so `input()` and `audio.write()` work side by side until `close()` or until a viewer takes control (`control_taken`). `input` resolves once the event is sent. */
-export interface AudioSession {
-  audio: AudioStream;
-  capabilities(): Promise<Capabilities>;
-  status(): Promise<Status>;
-  screenshot(path?: string): Promise<Uint8Array>;
-  input(event: InputEvent): Promise<void>;
-  close(): void;
-}
+export type AudioSession = Omit<Session, 'surface'> & { audio: AudioStream };
 
 function target({ url = 'http://127.0.0.1:8080', timeout = 10000, token, ca, certificate, connect, signal }: ClientOptions) {
   if (ca && certificate) throw new RelayError('invalid_option', 'Pass ca or certificate, not both.');
@@ -359,17 +352,24 @@ export async function connect(options: ConnectOptions = {}): Promise<Session | A
   return audio ? audioSession(rest, Boolean(viewOnly)) : controlSession(rest);
 }
 
+function sessionBase(server: Server, options: ClientOptions, getEnded: () => RelayError | undefined): Pick<Session, 'capabilities' | 'status' | 'screenshot'> {
+  return {
+    capabilities: () => request(server, '/capabilities'),
+    status: () => request(server, '/metrics'),
+    async screenshot(path) {
+      const ended = getEnded();
+      if (ended) throw ended;
+      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
+    },
+  };
+}
+
 async function audioSession(options: ClientOptions, viewOnly: boolean): Promise<AudioSession> {
   const server = target(options);
   const link = await AudioLink.open(server, viewOnly);
   return {
     audio: link.stream(),
-    capabilities: () => request(server, '/capabilities'),
-    status: () => request(server, '/metrics'),
-    async screenshot(path) {
-      if (link.ended) throw link.ended;
-      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
-    },
+    ...sessionBase(server, options, () => link.ended),
     input: (event) => link.input(event),
     close: () => link.close(),
   };
@@ -399,8 +399,7 @@ async function controlSession(options: ClientOptions): Promise<Session> {
   socket.addEventListener('close', ({ code }) => finish(closeError(code, 'Control')));
   socket.addEventListener('message', ({ data }) => {
     try {
-      if (!(data instanceof ArrayBuffer)) throw new Error('Non-binary message');
-      const message = parseMessage(data);
+      const message = decodeMessage(data);
       if (!ready) {
         if (message.type !== 'controlReady') throw new Error('Invalid ready message');
         generation = message.generation;
@@ -421,12 +420,7 @@ async function controlSession(options: ClientOptions): Promise<Session> {
   try { surface = await initial; } finally { clearTimeout(timer); }
   return {
     surface,
-    capabilities: () => request(server, '/capabilities'),
-    status: () => request(server, '/metrics'),
-    async screenshot(path) {
-      if (closed) throw ended!;
-      return screenshot({ ...options, url: server.base.href, timeout: server.timeout, token: server.token }, path);
-    },
+    ...sessionBase(server, options, () => ended),
     input(event) {
       if (closed) return Promise.reject(ended!);
       if (pending.size >= MAX_INPUT_PENDING) return Promise.reject(new RelayError('busy', 'Too many pending input requests'));

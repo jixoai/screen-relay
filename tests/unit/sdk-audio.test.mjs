@@ -1,30 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect, createClient } from '../../dist/sdk/index.js';
+import { nsl1Envelope } from './nsl1-envelope.mjs';
 
 const SAMPLE_RATE = 48000;
 const STEREO_FRAME_BYTES = 4;
 const MIC_FRAME_BYTES = 1920;
 
-function envelope(type, flags, generation, sequence, payload) {
-  const bytes = Buffer.alloc(20 + payload.length);
-  bytes.write('NSL1', 0, 'ascii'); bytes[4] = 1; bytes[5] = type;
-  bytes.writeUInt16BE(flags, 6);
-  bytes.writeUInt32BE(generation, 8);
-  bytes.writeUInt32BE(sequence, 12);
-  bytes.writeUInt32BE(payload.length, 16);
-  payload.copy(bytes, 20);
-  return bytes;
-}
-
 function state(bits, revision = 1, generation = 9) {
-  return envelope(10, 0, generation, 0, Buffer.from([bits, revision >> 8, revision & 0xff]));
+  return nsl1Envelope(10, generation, 0, Buffer.from([bits, revision >> 8, revision & 0xff]));
 }
 
 function audioPacket(sequence, timestampUs, pcm, generation = 9) {
   const timestamp = Buffer.alloc(8);
   timestamp.writeBigUInt64BE(BigInt(timestampUs));
-  return envelope(8, 1, generation, sequence, Buffer.concat([timestamp, pcm]));
+  return nsl1Envelope(8, generation, sequence, Buffer.concat([timestamp, pcm]), 1);
 }
 
 function pcm(frames, value) {
@@ -84,8 +74,7 @@ class FakeSocket extends EventTarget {
     this.dispatchMessage(state(bits, revision));
   }
 
-  dispatchMessage(buffer) {
-    const data = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+  dispatchMessage(data) {
     this.dispatchEvent(new MessageEvent('message', { data }));
   }
 
@@ -230,10 +219,10 @@ test('injectAudio rejects compressed, mislabeled, and malformed audio', async ()
   const original = globalThis.WebSocket; globalThis.WebSocket = FakeSocket;
   try {
     const client = createClient();
-    await assert.rejects(client.injectAudio(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0])), { reason: 'invalid_input' });
+    await assert.rejects(client.injectAudio(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0])), { reason: 'invalid_input', message: /MP3 audio is not supported/ });
     await assert.rejects(client.injectAudio(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 0, 0, 0])), { reason: 'invalid_input' });
     await assert.rejects(client.injectAudio(new Uint8Array([1, 2, 3, 4])), { reason: 'invalid_input' });
-    await assert.rejects(client.injectAudio(wav({ rate: 44100, frames: 1 })), { reason: 'invalid_input' });
+    await assert.rejects(client.injectAudio(wav({ rate: 44100, frames: 1 })), { reason: 'invalid_input', message: /44100 Hz/ });
     await assert.rejects(client.injectAudio(wav({ bits: 8, frames: 1 })), { reason: 'invalid_input' });
     await assert.rejects(client.injectAudio(wav({ channels: 2, frames: 1 }), { format: 'pcm-s16le' }), { reason: 'invalid_input' });
     await assert.rejects(client.injectAudio(new Uint8Array([1, 2, 3]), { format: 'pcm-s16le' }), { reason: 'invalid_input' });
