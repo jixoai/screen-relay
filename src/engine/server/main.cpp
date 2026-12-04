@@ -3,6 +3,7 @@
 #include <csignal>
 #include <iostream>
 #include <unistd.h>
+#include <utility>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -35,6 +36,14 @@ int main(int argc, char** argv) {
     std::cerr << "Capture startup failed: " << captureError << '\n';
     s.hub.stop();
     return 1;
+  }
+  if (backend.audio && (config.audio_output || config.mic)) {
+    try {
+      auto audio = backend.audio(relay::AudioBackendConfig{config.audio_output, config.mic, config.audio_attached});
+      std::string audioError;
+      if (!audio) std::cerr << "Audio unavailable: no audio backend\n";
+      else if (!s.hub.startAudio(std::move(audio), audioError)) std::cerr << "Audio unavailable: " << audioError << '\n';
+    } catch (const std::exception& error) { std::cerr << "Audio unavailable: " << error.what() << '\n'; }
   }
   try {
     s.input = std::make_unique<relay::InputController>(backend.input());

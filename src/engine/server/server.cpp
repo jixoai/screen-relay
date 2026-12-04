@@ -66,7 +66,9 @@ Server::Server(Config settings)
     : config(std::move(settings)),
       hub(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max, config.encoder},
           backendFor(config.backend).capture,
-          [w = wake] { w->cancel(); }) {}
+          [w = wake] { w->cancel(); }) {
+  hub.setAudioPolicy(config.audio_policy);
+}
 
 Server::ViewerSlot* Server::slotFor(lws* wsi) {
   for (auto& slot : viewers) if (slot.viewer == wsi) return &slot;
@@ -81,6 +83,33 @@ bool Server::holdsInput() const {
   return control || input_viewer;
 #endif
 }
+
+bool Server::ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const {
+  if (!sub) return false;
+  if (input_viewer) {
+    for (const auto& slot : viewers) if (slot.viewer == input_viewer) return slot.sub == sub;
+    return false;
+  }
+#ifdef RELAY_RTC
+  if (control) return false;
+  for (const auto& active : rtc.active) if (active.sub == sub) return active.owns_input;
+#endif
+  return false;
+}
+
+uint64_t Server::inputOwnerId() const {
+  if (input_viewer) {
+    for (const auto& slot : viewers) if (slot.viewer == input_viewer) return slot.sub ? slot.sub->id : 0;
+    return 0;
+  }
+#ifdef RELAY_RTC
+  if (control) return 0;
+  for (const auto& active : rtc.active) if (active.owns_input) return active.subscriber_id;
+#endif
+  return 0;
+}
+
+void Server::syncInputOwner() { hub.setInputOwner(inputOwnerId()); }
 
 void Server::wsViewerCounts(size_t& count, size_t& grantCount, bool& inputViewerHasGrant) const {
   count = 0;
@@ -156,24 +185,27 @@ void Server::closeActiveRtc(size_t index) {
     else grants.release(active.grant_id);
   }
   if (active.session) active.session->close();
+  syncInputOwner();
 }
 
 void Server::assignRtcInput() {
-  if (holdsInput()) return;
-  const auto now = Grants::Clock::now();
-  for (int pass = 0; pass < 2; ++pass) {
-    for (auto it = rtc.active.rbegin(); it != rtc.active.rend(); ++it) {
-      if (!it->can_input || it->session->closed() || (it->grant_id && !grants.active(it->grant_id, now))) continue;
-      if ((it->grant_id != 0) != (pass == 1)) continue;
-      it->owns_input = true;
-      if (input) input->resetLocks();
-      return;
+  if (!holdsInput()) {
+    const auto now = Grants::Clock::now();
+    for (int pass = 0; pass < 2 && !holdsInput(); ++pass) {
+      for (auto it = rtc.active.rbegin(); it != rtc.active.rend(); ++it) {
+        if (!it->can_input || it->session->closed() || (it->grant_id && !grants.active(it->grant_id, now))) continue;
+        if ((it->grant_id != 0) != (pass == 1)) continue;
+        it->owns_input = true;
+        if (input) input->resetLocks();
+        break;
+      }
     }
   }
+  syncInputOwner();
 }
 #endif
 
-int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices) {
+int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices, AudioFormat audio, bool video) {
   if (plan.closeStream) {
     if (input_viewer) {
       auto* previous = input_viewer;
@@ -198,7 +230,7 @@ int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, boo
     return -1;
   }
   const SubscriberRole role = socket == Socket::watch ? SubscriberRole::watch : SubscriberRole::controller;
-  auto sub = hub.attach(role, ++nextGeneration, clipboardNotices);
+  auto sub = hub.attach(role, ++nextGeneration, clipboardNotices, {}, StreamHub::Tracks{video, audio});
   if (!sub) {
 #ifdef RELAY_RTC
     assignRtcInput();
@@ -214,6 +246,8 @@ int Server::startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, boo
   target->width = width;
   target->height = height;
   updateSlotFlow(*target);
+  if (audio != AudioFormat::none) lws_callback_on_writable(wsi);
+  syncInputOwner();
   return 0;
 }
 
@@ -234,6 +268,7 @@ void Server::endStream(lws* wsi, bool handoff) {
 #else
   (void)handoff;
 #endif
+  syncInputOwner();
 }
 
 void Server::endControl(bool handoff) {
@@ -244,6 +279,7 @@ void Server::endControl(bool handoff) {
 #else
   (void)handoff;
 #endif
+  syncInputOwner();
 }
 
 void Server::endRtc() {
@@ -295,16 +331,17 @@ void Server::evict(lws* wsi, uint16_t code, const char* reason) {
 }
 namespace {
 /// The 20-byte NSL1 envelope of a received message, or false when it is malformed.
-bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq) {
-  if (b.size() < 20 || std::memcmp(b.data(), "NSL1", 4) || b[4] != 1 || u16(b.data()+6) || u32(b.data()+16) != b.size()-20) return false;
-  gen = u32(b.data()+8); seq = u32(b.data()+12);
+bool envelope(const std::vector<uint8_t>& b, uint32_t& gen, uint32_t& seq, uint16_t& flags) {
+  if (b.size() < 20 || std::memcmp(b.data(), "NSL1", 4) || b[4] != 1 || u32(b.data()+16) != b.size()-20) return false;
+  gen = u32(b.data()+8); seq = u32(b.data()+12); flags = u16(b.data()+6);
   return gen != 0;
 }
 }  // namespace
 bool Server::controlMessage() {
   const auto& b = control_received;
   uint32_t gen = 0, seq = 0;
-  if (!envelope(b, gen, seq) || b[5] != 3 || b.size() != 36 || !seq || gen != control_generation || replies.size() >= 32) return false;
+  uint16_t flags = 0;
+  if (!envelope(b, gen, seq, flags) || flags || b[5] != 3 || b.size() != 36 || !seq || gen != control_generation || replies.size() >= 32) return false;
   auto reply = std::make_shared<ControlReply>();
   reply->seq = seq; reply->status = input->apply(inputEvent(b.data()+20));
   replies.push_back(reply);
@@ -315,16 +352,55 @@ bool Server::streamMessage(ViewerSlot& slot) {
   if (!slot.sub) return false;
   const auto& b = slot.sub->received;
   uint32_t gen = 0, seq = 0;
-  if (!envelope(b, gen, seq)) return false;
+  uint16_t flags = 0;
+  if (!envelope(b, gen, seq, flags)) return false;
   if (b[5] == 2) {
-    if (b.size() != 20 && b.size() != 24) return false;
+    if (flags || (b.size() != 20 && b.size() != 24)) return false;
     const uint64_t wait = FlowControl::ackWaitUs(b.data() + 20, b.size() - 20);
     if (hub.acknowledge(slot.sub, gen, seq, nowUs(), wait)) updateSlotFlow(slot);
     return true;
   }
-  if (b[5] != 3 || b.size() != 36 || seq || gen != slot.sub->generation) return false;
-  if (input_viewer != slot.viewer) return true;
-  return input->apply(inputEvent(b.data() + 20)) != InputStatus::invalid;
+  if (b[5] == 3) {
+    if (b.size() != 36 || seq || flags || gen != slot.sub->generation) return false;
+    if (!ownsInput(slot.sub)) return true;
+    return input->apply(inputEvent(b.data() + 20)) != InputStatus::invalid;
+  }
+  if (b[5] == message_mic) {
+    if (slot.sub->audio_format == AudioFormat::none) return false;
+    const size_t size = b.size() - 20;
+    if (gen != slot.sub->generation || flags > audio_flag_pcm || !size || size > max_mic_bytes ||
+        (flags == audio_flag_pcm && size % 2)) return false;
+    if (!ownsInput(slot.sub)) return true;
+    (void)hub.writeMic(slot.sub, flags ? AudioFormat::pcm : AudioFormat::opus, b.data() + 20, size);
+    return true;
+  }
+  if (b[5] == message_track_mask) {
+    if (slot.sub->audio_format == AudioFormat::none) return false;
+    if (b.size() != 21 || seq || flags || gen != slot.sub->generation) return false;
+    return trackMessage(slot, b[20]);
+  }
+  return false;
+}
+bool Server::trackMessage(ViewerSlot& slot, uint8_t byte) {
+  TrackMask mask;
+  if (!trackMask(byte, mask)) return false;
+  if (mask.video) hub.resumeVideo(slot.sub); else hub.suspendVideo(slot.sub);
+  hub.setAudioTrack(slot.sub, mask.audio);
+  const auto* response = static_cast<HttpResponse*>(lws_wsi_user(slot.viewer));
+  if (mask.release_input) {
+    if (input_viewer == slot.viewer) {
+      release(); input->cancel(); input_viewer = nullptr;
+#ifdef RELAY_RTC
+      assignRtcInput();
+#endif
+    }
+  } else if (!holdsInput() && response && response->socket != Socket::watch) {
+    input_viewer = slot.viewer; input->resetLocks();
+  }
+  syncInputOwner();
+  updateSlotFlow(slot);
+  lws_callback_on_writable(slot.viewer);
+  return true;
 }
 
 void Server::updateSlotFlow(ViewerSlot& slot) {
@@ -436,6 +512,29 @@ int Server::writeSlot(ViewerSlot& slot) {
   if (!wsi || !slot.sub) return -1;
   updateSlotFlow(slot);
   std::vector<uint8_t> wire;
+  if (slot.sub->audio_format != AudioFormat::none) {
+    const auto status = hub.audioStatus(slot.sub);
+    if (status.revision != slot.audio_revision || status.flags != slot.audio_flags) {
+      audioStateMessage(wire, LWS_PRE, slot.sub->generation, status.flags, status.revision);
+      const size_t size = wire.size() - LWS_PRE;
+      if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
+      slot.audio_flags = status.flags;
+      slot.audio_revision = status.revision;
+      lws_callback_on_writable(wsi);
+      return 0;
+    }
+    AudioPacket packet;
+    bool more = false;
+    if (hub.popAudio(slot.sub, nowUs(), packet, more)) {
+      if (packet.frame &&
+          audioMessage(wire, LWS_PRE, slot.sub->generation, packet.sequence, slot.sub->audio_format, *packet.frame)) {
+        const size_t size = wire.size() - LWS_PRE;
+        if (lws_write(wsi, wire.data() + LWS_PRE, size, LWS_WRITE_BINARY) != int(size)) return -1;
+      }
+      lws_callback_on_writable(wsi);
+      return 0;
+    }
+  }
   if (slot.sub->last_sent_sequence && slot.sub->clipboard_pending) {
     clipboardNotice(wire, LWS_PRE, slot.sub->generation);
     const size_t size = wire.size() - LWS_PRE;
@@ -814,6 +913,9 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         }
         const std::string backend = s->input->name();
         const auto stats = s->hub.stats();
+        const auto audio = s->hub.audioCapabilities();
+        const auto audio_policy = s->hub.audioPolicy();
+        const std::string audio_error = s->hub.audioError();
         const bool rtc_enabled =
 #ifdef RELAY_RTC
             true;
@@ -834,7 +936,19 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
             ",\"rtc\":" + (rtc_enabled ? "true" : "false") +
             ",\"ice_servers\":" + std::to_string(s->config.ice_servers.size()) +
             ",\"input_endpoint\":\"/input\",\"max_input_batch\":" + std::to_string(max_input_batch) +
-            ",\"audio\":false,\"clipboard\":" + (s->clipboard.available() ? "true" : "false") +
+            ",\"audio\":" + (audio.output ? "true" : "false") +
+            ",\"audio_info\":{\"output\":" + (audio.output ? "true" : "false") +
+            ",\"microphone\":" + (audio.microphone ? "true" : "false") +
+            ",\"mic_demand\":" + (audio.mic_demand ? "true" : "false") +
+            ",\"loopback_mix\":" + (audio.loopback_mix ? "true" : "false") +
+            ",\"codecs\":" + (audio.output || audio.microphone ? "[\"opus\",\"pcm-s16le\"]" : "[]") +
+            ",\"sample_rate\":" + std::to_string(audio.sample_rate) +
+            ",\"background\":\"" + (audio_policy.background_continue ? "continue" : "pause") + "\"" +
+            ",\"echo_cancellation\":" + (audio_policy.echo_cancellation ? "true" : "false") +
+            ",\"noise_suppression\":" + (audio_policy.noise_suppression ? "true" : "false") +
+            ",\"auto_gain_control\":" + (audio_policy.auto_gain_control ? "true" : "false") +
+            ",\"error\":" + (audio_error.empty() ? std::string("null") : jsonString(audio_error)) + "}" +
+            ",\"clipboard\":" + (s->clipboard.available() ? "true" : "false") +
             ",\"clipboard_endpoint\":\"/clipboard\",\"max_clipboard_bytes\":" + std::to_string(max_clipboard_bytes) +
             ",\"resize\":false,\"ime\":false}";
         return jsonResponse(wsi, response, HTTP_STATUS_OK, json);
@@ -936,8 +1050,9 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         if (!grant || parsed.clipboard || (grant->scope == GrantScope::watch && parsed.socket != Socket::watch)) return 1;
         response->grant_id = grant->id;
       }
-      if (!s->planConnection(parsed.socket, response->grant_id != 0).open && parsed.socket != Socket::control) return 1;
+      if (openOutcome(parsed, s->planConnection(parsed.socket, response->grant_id != 0).open, s->holdsInput()) == OpenOutcome::reject) return 1;
       response->socket = parsed.socket; response->clipboard = parsed.clipboard;
+      response->audio = parsed.audio; response->video = parsed.video;
       return 0;
     }
     case LWS_CALLBACK_ESTABLISHED: {
@@ -950,7 +1065,8 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       const Socket socket = response->socket;
       const auto plan = s->planConnection(socket, response->grant_id != 0);
       if (!plan.open) {
-        if (socket == Socket::control) { s->evict(wsi, close_busy, "busy"); return 0; }
+        const auto outcome = openOutcome(Target{socket, response->clipboard, response->audio, response->video}, false, s->holdsInput());
+        if (outcome == OpenOutcome::busy) { s->evict(wsi, close_busy, "busy"); return 0; }
         return -1;
       }
       // Claimed only now, so a connection refused for another reason doesn't
@@ -963,9 +1079,10 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         s->control = wsi; s->control_generation = ++s->nextGeneration; s->control_received.clear();
         s->input->resetLocks();
         s->control_ready = true; lws_callback_on_writable(wsi);
+        s->syncInputOwner();
         return 0;
       }
-      return s->startStream(wsi, socket, plan, response->clipboard);
+      return s->startStream(wsi, socket, plan, response->clipboard, response->audio, response->video);
     }
     case LWS_CALLBACK_RECEIVE: {
       if (s->closing.count(wsi)) return 0;
@@ -976,7 +1093,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       auto& received = slot ? slot->sub->received : s->control_received;
       if (!lws_frame_is_binary(wsi) || len > 65536 - received.size()) return -1;
       received.insert(received.end(), static_cast<uint8_t*>(in), static_cast<uint8_t*>(in) + len);
-      if (received.size() > 36) return -1;
+      if (received.size() > (slot ? inboundLimit(slot->sub->audio_format) : 36)) return -1;
       if (lws_is_final_fragment(wsi) && !lws_remaining_packet_payload(wsi)) {
         if (!(slot ? s->streamMessage(*slot) : s->controlMessage())) return -1;
         received.clear();
@@ -1119,8 +1236,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           }
         }
         for (const auto& record : active.session->takeInput()) {
-          if (active.owns_input && !s->input_viewer && !s->control &&
-              s->input && s->input->pending() < max_queued_events) {
+          if (s->ownsInput(active.sub) && s->input && s->input->pending() < max_queued_events) {
             s->input->apply(inputEvent(record.data()));
           }
         }

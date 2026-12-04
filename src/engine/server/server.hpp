@@ -33,6 +33,8 @@ struct HttpResponse {
   bool image_headers, clipboard, input_reply, input_headers, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;
+  AudioFormat audio;
+  bool video;
 };
 
 struct Server {
@@ -59,6 +61,8 @@ struct Server {
     lws* viewer = nullptr;
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint16_t width = 0, height = 0;
+    uint16_t audio_revision = 0;
+    uint8_t audio_flags = 0;
   };
 
   Config config;
@@ -124,7 +128,15 @@ struct Server {
   void closeActiveRtc(size_t index);
   void assignRtcInput();
 #endif
-  int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices);
+  int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices, AudioFormat audio, bool video);
+  /** The single input and mic gate: whether sub currently owns the desktop input. */
+  bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
+  /** The id of the subscriber that owns input right now, 0 when none does. */
+  uint64_t inputOwnerId() const;
+  /** Tells StreamHub which subscriber owns input and the microphone. */
+  void syncInputOwner();
+  /** Applies a type 11 track mask to the socket's subscriber and its input state. */
+  bool trackMessage(ViewerSlot& slot, uint8_t byte);
   void updateSlotFlow(ViewerSlot& slot);
   int writeSlot(ViewerSlot& slot);
   void release();

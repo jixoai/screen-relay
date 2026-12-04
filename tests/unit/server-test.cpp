@@ -453,6 +453,34 @@ int main() {
     error.clear();
     assert(!engineConfig({"--encoder", value}, engine, &error));
   }
+  assert(engineConfig({}, engine) && engine.audio_output && engine.mic && !engine.audio_attached &&
+         engine.audio_policy.background_continue && engine.audio_policy.echo_cancellation &&
+         engine.audio_policy.noise_suppression && engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--audio-output", "auto"}, engine) && engine.audio_output);
+  assert(engineConfig({"--audio-output", "off"}, engine) && !engine.audio_output);
+  assert(engineConfig({"--mic", "on-demand"}, engine) && engine.mic);
+  assert(engineConfig({"--mic", "off"}, engine) && !engine.mic);
+  assert(engineConfig({"--audio-background", "continue"}, engine) && engine.audio_policy.background_continue);
+  assert(engineConfig({"--audio-background", "pause"}, engine) && !engine.audio_policy.background_continue);
+  assert(engineConfig({"--echo-cancellation", "on"}, engine) && engine.audio_policy.echo_cancellation);
+  assert(engineConfig({"--echo-cancellation", "off"}, engine) && !engine.audio_policy.echo_cancellation);
+  assert(engineConfig({"--noise-suppression", "on"}, engine) && engine.audio_policy.noise_suppression);
+  assert(engineConfig({"--noise-suppression", "off"}, engine) && !engine.audio_policy.noise_suppression);
+  assert(engineConfig({"--auto-gain-control", "on"}, engine) && engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--auto-gain-control", "off"}, engine) && !engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--audio-attached", "--fps", "30"}, engine) && engine.audio_attached && engine.fps == 30);
+  for (const auto& [options, message] : std::vector<std::pair<std::vector<std::string>, const char*>>{
+         {{"--audio-output", "on"}, "--audio-output must be auto or off"},
+         {{"--mic", "on"}, "--mic must be on-demand or off"},
+         {{"--audio-background", "stop"}, "--audio-background must be continue or pause"},
+         {{"--echo-cancellation", "yes"}, "--echo-cancellation must be on or off"},
+         {{"--noise-suppression", "maybe"}, "--noise-suppression must be on or off"},
+         {{"--auto-gain-control", "1"}, "--auto-gain-control must be on or off"}}) {
+    error.clear();
+    assert(!engineConfig(options, engine, &error) && error == message);
+  }
+  error.clear();
+  assert(!engineConfig({"--mic"}, engine, &error) && error == "Missing value for --mic");
   {
     IceServer server;
     assert(parseIceServer("stun:stun.example.com", server) && server.raw == "stun:stun.example.com" && server.url == "stun:stun.example.com" &&
