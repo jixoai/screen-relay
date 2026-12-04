@@ -24,6 +24,15 @@ await Promise.all(entries.map(async ({ entry, outfile, neutral }) => {
   });
   await chmod(outfile, 0o755);
 }));
+const worklet = await build({
+  entryPoints: ['viewer/audio-worklet.ts'],
+  bundle: true,
+  write: false,
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2020',
+});
+const workletText = worklet.outputFiles[0].text;
 await build({
   entryPoints: ['viewer/main.ts'],
   outfile: 'dist/viewer/viewer.js',
@@ -32,6 +41,7 @@ await build({
   format: 'iife',
   globalName: 'relayViewer',
   target: 'es2020',
+  define: { __RELAY_AUDIO_WORKLET__: JSON.stringify(workletText) },
 });
 await mkdir('dist/viewer', { recursive: true });
 await copyFile('viewer/index.html', 'dist/viewer/index.html');

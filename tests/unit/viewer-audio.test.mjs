@@ -433,3 +433,199 @@ describe('audio helpers', () => {
     assert.equal(audioView(playing()).mic.reason, 'Turns on when a remote app uses the microphone');
   });
 });
+
+const processors = new Map();
+
+class StubPort {
+  constructor() {
+    this.messages = [];
+    this.onmessage = null;
+  }
+
+  postMessage(message, transfer) {
+    this.messages.push({ message, transfer: transfer ?? [] });
+  }
+}
+
+class StubAudioWorkletProcessor {
+  constructor() {
+    this.port = new StubPort();
+  }
+}
+
+globalThis.sampleRate = 48000;
+globalThis.AudioWorkletProcessor = StubAudioWorkletProcessor;
+globalThis.registerProcessor = (name, constructor) => processors.set(name, constructor);
+
+const { outputFiles } = await build({
+  entryPoints: ['viewer/audio-worklet.ts'],
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'neutral',
+});
+const module = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString('base64')}`);
+const { PlayoutRing, MicChunker } = module;
+
+function ones(length, value = 1) {
+  return new Float32Array(length).fill(value);
+}
+
+function pull(ring, length = 128) {
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  ring.pull(left, right);
+  return { left, right };
+}
+
+describe('audio worklet', () => {
+  test('buffers silently until 60 ms is available, then plays', () => {
+    const ring = new PlayoutRing(48000);
+    ring.push(ones(960), ones(960));
+    const silent = pull(ring);
+    assert.equal(ring.level, 'buffering');
+    assert.ok(silent.left.every((sample) => sample === 0));
+    assert.ok(silent.right.every((sample) => sample === 0));
+    assert.equal(ring.buffered, 960);
+
+    ring.push(ones(960), ones(960));
+    ring.push(ones(960), ones(960));
+    assert.equal(ring.buffered, 2880);
+    assert.equal(ring.level, 'buffering');
+
+    const started = pull(ring);
+    assert.equal(ring.level, 'playing');
+    assert.equal(started.left[0], 0);
+    assert.equal(started.left[127], 1);
+  });
+
+  test('fades in from zero and reaches full scale after the ramp', () => {
+    const ring = new PlayoutRing(48000);
+    ring.push(ones(2880), ones(2880));
+    const { left, right } = pull(ring);
+    assert.equal(left[0], 0);
+    assert.equal(right[0], 0);
+    assert.ok(Math.abs(left[1] - 1 / 120) < 1e-6);
+    assert.ok(Math.abs(left[119] - 119 / 120) < 1e-6);
+    assert.equal(left[120], 1);
+    assert.equal(left[127], 1);
+  });
+
+  test('drops the oldest frames back to the target when the cap is exceeded', () => {
+    const ring = new PlayoutRing(48000);
+    ring.push(ones(7200), ones(7200));
+    assert.equal(ring.buffered, 7200);
+    assert.equal(ring.dropped, 0);
+    ring.push(ones(200), ones(200));
+    assert.equal(ring.buffered, 2880);
+    assert.equal(ring.dropped, 4520);
+  });
+
+  test('fades the tail, zero-fills, and buffers again on underrun', () => {
+    const ring = new PlayoutRing(48000);
+    ring.push(ones(2880), ones(2880));
+    pull(ring);
+    assert.equal(ring.level, 'playing');
+    for (let i = 0; i < 21; i += 1) pull(ring);
+    assert.equal(ring.buffered, 64);
+    assert.equal(ring.underruns, 0);
+
+    const tail = pull(ring);
+    assert.equal(ring.underruns, 1);
+    assert.equal(ring.level, 'buffering');
+    assert.ok(Math.abs(tail.left[63]) < 1e-6);
+    assert.ok(tail.left.slice(64).every((sample) => sample === 0));
+    assert.ok(tail.right.slice(64).every((sample) => sample === 0));
+
+    const silent = pull(ring);
+    assert.ok(silent.left.every((sample) => sample === 0));
+  });
+
+  test('flushes buffered frames and resets to buffering', () => {
+    const ring = new PlayoutRing(48000);
+    ring.push(ones(3840), ones(3840));
+    pull(ring);
+    assert.equal(ring.level, 'playing');
+    ring.flush();
+    assert.equal(ring.buffered, 0);
+    assert.equal(ring.level, 'buffering');
+    const silent = pull(ring);
+    assert.ok(silent.left.every((sample) => sample === 0));
+  });
+
+  test('downmixes stereo to mono and emits fixed frames across uneven pushes', () => {
+    const chunker = new MicChunker(960);
+    const frames = [];
+    frames.push(...chunker.push([ones(400, 1), ones(400, 3)]));
+    assert.equal(frames.length, 0);
+    frames.push(...chunker.push([ones(600, 1), ones(600, 3)]));
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].length, 960);
+    assert.equal(frames[0][0], 2);
+    assert.equal(frames[0][959], 2);
+    frames.push(...chunker.push([ones(920, 1), ones(920, 3)]));
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].length, 960);
+    assert.equal(frames[1][0], 2);
+  });
+
+  test('relay-playout pulls frames and reports level changes', () => {
+    const Playout = processors.get('relay-playout');
+    const processor = new Playout();
+    const outputs = [[new Float32Array(128), new Float32Array(128)]];
+
+    processor.process([], outputs);
+    assert.equal(processor.port.messages.length, 0);
+    assert.ok(outputs[0][0].every((sample) => sample === 0));
+
+    processor.port.onmessage({ data: { type: 'frame', left: ones(960), right: ones(960) } });
+    processor.process([], outputs);
+    assert.equal(processor.port.messages.length, 0);
+    assert.ok(outputs[0][0].every((sample) => sample === 0));
+
+    processor.port.onmessage({ data: { type: 'frame', left: ones(960), right: ones(960) } });
+    processor.port.onmessage({ data: { type: 'frame', left: ones(960), right: ones(960) } });
+    processor.process([], outputs);
+    assert.equal(processor.port.messages.length, 1);
+    const playing = processor.port.messages[0].message;
+    assert.equal(playing.type, 'level');
+    assert.equal(playing.level, 'playing');
+    assert.equal(playing.underruns, 0);
+    assert.equal(playing.dropped, 0);
+    assert.ok(playing.bufferedMs > 0);
+
+    processor.process([], outputs);
+    assert.equal(processor.port.messages.length, 1);
+
+    processor.port.onmessage({ data: { type: 'flush' } });
+    processor.process([], outputs);
+    assert.equal(processor.port.messages.length, 2);
+    const buffering = processor.port.messages[1].message;
+    assert.equal(buffering.level, 'buffering');
+    assert.equal(buffering.bufferedMs, 0);
+  });
+
+  test('relay-capture posts mono mic frames with a transfer list', () => {
+    const Capture = processors.get('relay-capture');
+    const capture = new Capture();
+    const outputs = [[new Float32Array(128)]];
+    capture.process([[]], outputs);
+    assert.equal(capture.port.messages.length, 0);
+
+    capture.process([[ones(960, 0.5)]], outputs);
+    assert.equal(capture.port.messages.length, 1);
+    const { message, transfer } = capture.port.messages[0];
+    assert.equal(message.type, 'mic');
+    assert.equal(message.samples.length, 960);
+    assert.equal(message.samples[0], 0.5);
+    assert.equal(transfer.length, 1);
+    assert.equal(transfer[0], message.samples.buffer);
+    assert.ok(outputs[0][0].every((sample) => sample === 0));
+  });
+
+  test('registers both processors under their exact names', () => {
+    assert.equal(typeof processors.get('relay-playout'), 'function');
+    assert.equal(typeof processors.get('relay-capture'), 'function');
+    assert.deepEqual([...processors.keys()].sort(), ['relay-capture', 'relay-playout']);
+  });
+});
