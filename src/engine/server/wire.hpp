@@ -51,6 +51,8 @@ struct RtcAdmission {
 /** Checks total and delegated viewer limits and whether an owner must replace a viewer. */
 RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
                           size_t rtcViewerCount, size_t rtcGrantViewerCount, uint64_t callerGrantId, bool hasReplaceableGrantRtc);
+/** Viewer slots a pending WebRTC offer holds while it settles: one when promoting it adds a viewer, none when it replaces one or no longer fits. */
+size_t rtcOfferSlots(const RtcAdmission& admission);
 enum class RtcOfferOutcome : uint8_t { waiting, answered, failed };
 /** Classifies a pending RTC offer from its answer gate and terminal closed state. */
 RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClosed);

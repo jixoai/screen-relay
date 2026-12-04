@@ -107,7 +107,7 @@ ConnectionPlan Server::planConnection(Socket socket, bool grant) {
     if (active.grant_id) ++grantCount;
     if (active.owns_input) { rtc_owns_input = true; inputViewerHasGrant = active.grant_id != 0; }
   }
-  if (rtc.hasOffer()) {
+  if (rtc.hasOffer() && rtcOfferSlots(planRtcAdmission(rtc.offer.grant_id))) {
     ++count;
     if (rtc.offer.grant_id) ++grantCount;
   }
