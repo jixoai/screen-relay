@@ -95,6 +95,16 @@ test('an empty SCREEN_RELAY_CONFIG is treated as unset', () => {
   assert.equal(parseCommand(['up'], { SCREEN_RELAY_CONFIG: '' }).config, undefined);
 });
 
+test('--audio-output, --mic, --audio-background and --no-echo-cancellation take validated values', () => {
+  const args = parseCommand(['up', '--audio-output', 'off', '--mic', 'off', '--audio-background', 'pause', '--no-echo-cancellation'], {});
+  assert.equal(args['audio-output'], 'off');
+  assert.equal(args.mic, 'off');
+  assert.equal(args['audio-background'], 'pause');
+  assert.equal(args['echo-cancellation'], false);
+  assert.throws(() => parseCommand(['up', '--audio-output', 'loud'], {}), /Invalid audio-output.*auto, off/);
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_AUDIO_MIC: 'off' }).mic, 'off');
+});
+
 test('macOS attaches with its backend and starts apps without display variables', { skip: process.platform !== 'darwin' }, async () => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   const keys = ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'SCREEN_RELAY_TEST_BACKENDS'];

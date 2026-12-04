@@ -36,6 +36,20 @@ keyboard:
   # Layout name such as us, de or fr, or a comma-separated list. Linux only.
   layout: us
 
+audio:
+  # auto or off. auto streams desktop audio to every viewer; off turns desktop audio off.
+  output: auto
+  # on-demand or off. Linux only. on-demand feeds the session microphone while a desktop app records.
+  mic: on-demand
+  # continue or pause. continue keeps audio playing in a hidden viewer tab; pause pauses the viewer.
+  background: continue
+  # true or false. Browser microphone default; each viewer can override it.
+  echo_cancellation: true
+  # true or false. Browser microphone default; each viewer can override it.
+  noise_suppression: true
+  # true or false. Browser microphone default; each viewer can override it.
+  auto_gain_control: true
+
 # Linux only. xfce, none, or a command. Default: xfce (x11) or foot (wayland), or none with --display.
 # desktop: xfce
 
