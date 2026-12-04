@@ -219,6 +219,17 @@ function audioPlan(args: SessionArgs, backend: string, attached: boolean): Audio
   return which('pulseaudio') ? 'private' : 'isolated';
 }
 
+function createPrivateDir(prefix: string) {
+  const path = mkdtempSync(prefix);
+  return {
+    path,
+    identify() {
+      const stat = lstatSync(path, { bigint: true });
+      return { dev: String(stat.dev), ino: String(stat.ino), uid: String(stat.uid) };
+    },
+  };
+}
+
 export class Session {
   readonly args: SessionArgs;
   readonly dir: string;
@@ -310,10 +321,9 @@ export class Session {
       return null;
     }
     this.env.LANG ??= 'C.UTF-8';
-    this.runtimeDir = mkdtempSync('/tmp/relay-');
-    const runtimeStat = lstatSync(this.runtimeDir, { bigint: true });
-    this.save({ backend: 'wayland', runtimeDir: this.runtimeDir,
-      runtimeIdentity: { dev: String(runtimeStat.dev), ino: String(runtimeStat.ino), uid: String(runtimeStat.uid) } });
+    const runtime = createPrivateDir('/tmp/relay-');
+    this.runtimeDir = runtime.path;
+    this.save({ backend: 'wayland', runtimeDir: this.runtimeDir, runtimeIdentity: runtime.identify() });
     this.env.XDG_RUNTIME_DIR = this.runtimeDir;
     delete this.env.DISPLAY;
     delete this.env.WAYLAND_DISPLAY;
@@ -383,11 +393,11 @@ export class Session {
     if (missing.length) throw new Failure('missing_dependency', `Missing ${missing.join(', ')}`, `Run \`${installCommand(backend)}\`, or check with \`${backend === 'wayland' ? 'SCREEN_RELAY_BACKEND=wayland ' : ''}screen-relay doctor\`.`);
     const audio = audioPlan(this.args, backend, attached);
     if (audio) {
-      const audioDir = mkdtempSync('/tmp/sr-pa-');
-      const audioStat = lstatSync(audioDir, { bigint: true });
+      const { path: audioDir, identify } = createPrivateDir('/tmp/sr-pa-');
+      const audioIdentity = identify();
       writeAudioConfig(audioDir, audio);
       Object.assign(this.env, pulseEnvironment(audioDir));
-      this.save({ audioDir, audioIdentity: { dev: String(audioStat.dev), ino: String(audioStat.ino), uid: String(audioStat.uid) } });
+      this.save({ audioDir, audioIdentity });
       if (audio === 'private') {
         try {
           await startPulse((command, options) => this.spawn('audio', command, { ...options, env: { ...options.env, ...this.env } }), audioDir, this.args.signal);
@@ -444,10 +454,7 @@ export class Session {
     const viewer = join(LAUNCHER_DIR, '..', 'viewer');
     if (!existsSync(join(dirname(engine), 'viewer')) && existsSync(join(viewer, 'viewer.js'))) engineCommand.push('--viewer-dir', viewer);
     if (this.args.output) engineCommand.push('--output', this.args.output);
-    if (this.args['audio-output'] !== undefined) engineCommand.push('--audio-output', this.args['audio-output']);
-    if (this.args.mic !== undefined) engineCommand.push('--mic', this.args.mic);
-    if (this.args['audio-background'] !== undefined) engineCommand.push('--audio-background', this.args['audio-background']);
-    for (const flag of ['echo-cancellation', 'noise-suppression', 'auto-gain-control'] as const) {
+    for (const flag of ['audio-output', 'mic', 'audio-background', 'echo-cancellation', 'noise-suppression', 'auto-gain-control'] as const) {
       const value = this.args[flag];
       if (value !== undefined) engineCommand.push(`--${flag}`, value === true ? 'on' : value === false ? 'off' : value);
     }

@@ -548,6 +548,17 @@ test('piped help and errors contain no ANSI escape codes', () => {
   }
 });
 
+function writeFakePulseAudio(bin) {
+  writeFileSync(join(bin, 'pulseaudio'), `#!/usr/bin/env node
+import { createServer } from 'node:net';
+import { readFileSync } from 'node:fs';
+const file = process.argv[process.argv.indexOf('-F') + 1];
+const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
+const socket = /socket=(\\S+)/.exec(line)[1];
+createServer(() => {}).listen(socket);
+`, { mode: 0o755 });
+}
+
 test('startPulse waits for the native socket and fails when pulseaudio exits', { skip: process.platform !== 'linux' }, async () => {
   const environment = pulseEnvironment('/tmp/relay-audio');
   assert.equal(environment.PULSE_SERVER, 'unix:/tmp/relay-audio/native');
@@ -566,14 +577,7 @@ test('startPulse waits for the native socket and fails when pulseaudio exits', {
   const first = join(directory, 'pulse-first');
   mkdirSync(first, { mode: 0o700 });
   try {
-    writeFileSync(pulseaudio, `#!/usr/bin/env node
-import { createServer } from 'node:net';
-import { readFileSync } from 'node:fs';
-const file = process.argv[process.argv.indexOf('-F') + 1];
-const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
-const socket = /socket=(\\S+)/.exec(line)[1];
-createServer(() => {}).listen(socket);
-`, { mode: 0o755 });
+    writeFakePulseAudio(bin);
     const child = await startPulse(start, first);
     assert.equal(child.exitCode, null);
     assert.equal(statSync(join(first, 'native')).isSocket(), true);
@@ -682,14 +686,7 @@ test('a managed audio session starts the private daemon before the display and l
   try {
     writeFakeX11Engine();
     writeFakeXvfb(bin);
-    writeFileSync(join(bin, 'pulseaudio'), `#!/usr/bin/env node
-import { createServer } from 'node:net';
-import { readFileSync } from 'node:fs';
-const file = process.argv[process.argv.indexOf('-F') + 1];
-const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
-const socket = /socket=(\\S+)/.exec(line)[1];
-createServer(() => {}).listen(socket);
-`, { mode: 0o755 });
+    writeFakePulseAudio(bin);
     process.env.PATH = `${bin}:${previousPath}`;
     session = new Session({ command: 'up', json: true, name: 'managed', port: await freePort(), backend: 'x11', desktop: 'none',
       resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
@@ -718,25 +715,14 @@ createServer(() => {}).listen(socket);
 test('an attached session forwards audio flags but never starts the private daemon', { skip: process.platform !== 'linux' }, async () => {
   const engine = join(directory, 'relay-engine');
   const sessionDir = mkdtempSync(join(directory, 'audio-session-'));
-  writeFileSync(engine, `#!/usr/bin/env node
-import { createServer } from 'node:http';
-import { writeFileSync } from 'node:fs';
-if (process.argv.includes('--help')) {
-  console.log('Compiled backends: x11');
-} else {
-  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
-  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
-  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
-  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
-}
-`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'attached-bin-'));
   let session;
   try {
-    const probe = createServer();
-    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-    const port = probe.address().port;
-    await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
-    session = new Session({ command: 'up', json: true, name: 'audio', port, backend: 'x11', display: ':77', desktop: 'none',
+    writeFakeX11Engine();
+    writeFakePulseAudio(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    session = new Session({ command: 'up', json: true, name: 'audio', port: await freePort(), backend: 'x11', display: ':77', desktop: 'none',
       'audio-output': 'auto', mic: 'off', 'echo-cancellation': false, 'noise-suppression': 'on',
       resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
     await session.start();
@@ -748,7 +734,9 @@ if (process.argv.includes('--help')) {
     assert.equal(session.children.has('audio'), false);
   } finally {
     if (session) await session.cleanup();
+    process.env.PATH = previousPath;
     rmSync(engine, { force: true });
+    rmSync(bin, { recursive: true, force: true });
   }
 });
 

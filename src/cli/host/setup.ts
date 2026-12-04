@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { confirm, isCancel, select } from '@clack/prompts';
@@ -8,7 +8,7 @@ import { interactive } from '../mode.js';
 import { count, duration, emit, Failure, nextStep, printWarning, quote, receipt, row } from '../output.js';
 import { theme } from '../theme.js';
 import { engineDirectory, isLinux, LAUNCHER_DIR, pulsePlugin, requireHost, run, which, type HostArgs } from './common.js';
-import { audioSetup, detectFamily, groupPackages, installCommand, installedCheck, packagesFor, provides, type AudioSetup, type Family } from './packages.js';
+import { audioSetup, detectFamily, groupPackages, installCommand, installedCheck, packagesFor, provides, readOsRelease, type AudioSetup, type Family } from './packages.js';
 import { claimLock, lockOwnerAlive } from './state.js';
 import { compiledBackends, findEngine, requestedBackend, sessionNeeds } from './supervisor.js';
 import { forgetMsys2Installation, MSYS2_PATH, msys2Failure, msys2Installation, msys2Shell, repairMsys2, wingetPath } from './windows.js';
@@ -52,9 +52,7 @@ function buildable(backends: Backend[]): boolean {
 /** The Linux package family for this host, or undefined when it is not Linux or the distro is not supported. */
 function linuxFamily(): Family | undefined {
   if (!isLinux()) return undefined;
-  let osRelease = '';
-  try { osRelease = readFileSync('/etc/os-release', 'utf8'); } catch {}
-  return detectFamily(osRelease);
+  return detectFamily(readOsRelease());
 }
 
 /** Whether this family's package manager reports the package installed; apt prints a status word to check. */
@@ -183,8 +181,7 @@ function packageWork(groups: string[], audio: Plan['audio'], args: Args): { mana
       },
     };
   }
-  let osRelease = '';
-  try { osRelease = readFileSync('/etc/os-release', 'utf8'); } catch {}
+  const osRelease = readOsRelease();
   const family = detectFamily(osRelease);
   if (!family) {
     throw new Failure('unsupported_platform', 'Automatic setup supports Debian, Ubuntu, Fedora, Arch Linux, and Alpine',

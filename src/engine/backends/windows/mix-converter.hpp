@@ -29,7 +29,6 @@ class MixConverter {
   const std::vector<int16_t>& silence(size_t frames);
 
  private:
-  const std::vector<int16_t>& run(const uint8_t* data, size_t frames);
   SwrContext* swr_ = nullptr;
   std::vector<int16_t> out_;
   std::vector<uint8_t> zeros_;

@@ -18,14 +18,12 @@ AVSampleFormat sampleFormat(MixSample sample) {
   }
   return AV_SAMPLE_FMT_S16;
 }
-
-/// Bytes per sample of a packed mix sample layout.
-size_t sampleBytes(MixSample sample) { return sample == MixSample::s16 ? 2 : 4; }
 }
 
 MixConverter::MixConverter(const MixFormat& format) {
   if (!format.rate || !format.channels)
     throw std::runtime_error("the audio mix format needs a sample rate and a channel count");
+  const AVSampleFormat sample = sampleFormat(format.sample);
   AVChannelLayout input{};
   int status = 0;
   if (format.channel_mask) status = av_channel_layout_from_mask(&input, format.channel_mask);
@@ -33,12 +31,12 @@ MixConverter::MixConverter(const MixFormat& format) {
   AVChannelLayout output{};
   if (!status) status = av_channel_layout_from_mask(&output, AV_CH_LAYOUT_STEREO);
   if (!status)
-    status = swr_alloc_set_opts2(&swr_, &output, AV_SAMPLE_FMT_S16, 48000, &input, sampleFormat(format.sample),
+    status = swr_alloc_set_opts2(&swr_, &output, AV_SAMPLE_FMT_S16, 48000, &input, sample,
                                  int(format.rate), 0, nullptr);
   av_channel_layout_uninit(&input);
   av_channel_layout_uninit(&output);
   if (status >= 0 && swr_init(swr_) >= 0) {
-    frame_bytes_ = size_t(format.channels) * sampleBytes(format.sample);
+    frame_bytes_ = size_t(format.channels) * av_get_bytes_per_sample(sample);
     return;
   }
   swr_free(&swr_);
@@ -47,14 +45,12 @@ MixConverter::MixConverter(const MixFormat& format) {
 
 MixConverter::~MixConverter() { swr_free(&swr_); }
 
-const std::vector<int16_t>& MixConverter::convert(const uint8_t* data, size_t frames) { return run(data, frames); }
-
 const std::vector<int16_t>& MixConverter::silence(size_t frames) {
   zeros_.assign(frames * frame_bytes_, 0);
-  return run(zeros_.empty() ? nullptr : zeros_.data(), frames);
+  return convert(zeros_.empty() ? nullptr : zeros_.data(), frames);
 }
 
-const std::vector<int16_t>& MixConverter::run(const uint8_t* data, size_t frames) {
+const std::vector<int16_t>& MixConverter::convert(const uint8_t* data, size_t frames) {
   const int64_t bound = swr_get_out_samples(swr_, int(frames));
   if (bound < 0) throw std::runtime_error("the audio resampler could not size its output");
   out_.assign(std::max<size_t>(size_t(bound), 1) * 2, 0);

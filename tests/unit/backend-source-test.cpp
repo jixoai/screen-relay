@@ -1,6 +1,8 @@
 #include "backends/linux/audio.hpp"
 #include "backends/macos/audio-sink.hpp"
+#ifdef RELAY_AUDIO
 #include "backends/windows/mix-converter.hpp"
+#endif
 #include "core/capture.hpp"
 #include "core/wait.hpp"
 #ifdef __APPLE__
@@ -399,7 +401,6 @@ static void bufferedDamageDrainedWithoutWake() {
   require(state->captures >= 2, "buffered damage did not trigger a second capture");
   encoder.stop();
 }
-/// A stream added while the snapshot is enumerated is fetched after listDone instead of being missed.
 static void watcherCatchesStreamAddedDuringSnapshot() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 7;
@@ -417,7 +418,6 @@ static void watcherCatchesStreamAddedDuringSnapshot() {
   require(watch.demanded(), "stream added mid-snapshot did not demand after its fetch");
 }
 
-/// A snapshot entry that arrives after the stream was removed is ignored.
 static void watcherIgnoresRemovedSnapshotEntry() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 4;
@@ -430,7 +430,6 @@ static void watcherIgnoresRemovedSnapshotEntry() {
   require(!watch.demanded(), "removed stream was restored by the snapshot list");
 }
 
-/// A removed stream stays gone when its pending reply lands, and later streams still work.
 static void watcherDropsLateReplyForRemovedStream() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 3;
@@ -451,7 +450,6 @@ static void watcherDropsLateReplyForRemovedStream() {
   require(watch.demanded(), "a later stream did not demand after a removed stream reply");
 }
 
-/// A fetch whose stream no longer exists drops it, whether it came from the snapshot or an event.
 static void watcherClearsMissingStreams() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 5;
@@ -469,7 +467,6 @@ static void watcherClearsMissingStreams() {
   require(!watch.demanded(), "missing event stream still demanded the microphone");
 }
 
-/// Corked, meter, internal, and foreign streams are excluded, and uncorking a stream flips demand.
 static void watcherExcludesCorkedInternalAndMeterStreams() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 11;
@@ -492,7 +489,6 @@ static void watcherExcludesCorkedInternalAndMeterStreams() {
   require(!watch.demanded(), "recorked stream still demanded the microphone");
 }
 
-/// Demand waits for the snapshot to finish, and a reconnect rebuilds it from a fresh snapshot.
 static void watcherRebuildsOnReconnect() {
   using namespace relay::linux_audio;
   constexpr uint32_t mic = 2;
@@ -518,12 +514,10 @@ static void watcherRebuildsOnReconnect() {
   require(watch.demanded(), "new cycle did not demand for a fetched stream");
 }
 
+#ifdef RELAY_AUDIO
 static constexpr double tone_pi = 3.14159265358979323846;
-/// Goertzel coefficient for the 1 kHz bin of 48 kHz output.
 static constexpr double goertzel_1khz = 1.9828897227476208;
-/// Goertzel coefficient for the 3 kHz bin of 48 kHz output.
 static constexpr double goertzel_3khz = 1.8477590650225735;
-/// Goertzel power of one channel over the whole buffer at the bin the coefficient selects.
 static double tonePower(const std::vector<int16_t>& pcm, size_t channel, double coefficient) {
   double previous = 0, before = 0;
   for (size_t frame = 0; frame < pcm.size() / 2; ++frame) {
@@ -587,8 +581,8 @@ static void mixConverterRejectsInvalidFormat() {
   }
   require(threw, "a mix format without channels was accepted");
 }
+#endif
 
-/// An in-flight audio callback keeps detach on another thread waiting until it returns.
 static void audioSinkWaitsForCallback() {
   relay::macos::AudioSink sink;
   std::atomic<bool> entered{false}, released{false}, detached{false}, delivered{false};
@@ -609,7 +603,6 @@ static void audioSinkWaitsForCallback() {
   require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
 }
 
-/// detach from inside the callback on the same thread returns at once and stops later deliveries.
 static void audioSinkDetachesFromOwnCallback() {
   relay::macos::AudioSink sink;
   std::atomic<bool> returned{false};
@@ -628,7 +621,6 @@ static void audioSinkDetachesFromOwnCallback() {
   require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
 }
 
-/// An in-flight error callback keeps detach on another thread waiting until it returns.
 static void audioSinkWaitsForErrorCallback() {
   relay::macos::AudioSink sink;
   std::atomic<bool> entered{false}, released{false}, detached{false}, failed{false};
@@ -658,12 +650,18 @@ int main() {
     watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
     watcherExcludesCorkedInternalAndMeterStreams(); watcherRebuildsOnReconnect();
+#ifdef RELAY_AUDIO
     mixConverterConvertsFormats(); mixConverterRejectsInvalidFormat();
+#endif
     audioSinkWaitsForCallback(); audioSinkDetachesFromOwnCallback(); audioSinkWaitsForErrorCallback();
 #ifdef __APPLE__
     zeroCopyRefinementPreservesImage();
 #endif
-    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher, audio sink and mix converter passed");
+    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher, audio sink"
+#ifdef RELAY_AUDIO
+              " and mix converter"
+#endif
+              " passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "backend source: %s\n", error.what()); return 1;

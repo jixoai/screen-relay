@@ -19,6 +19,14 @@ const unsupported = ['rhel', 'rocky', 'almalinux', 'centos'];
 const runtimeDirectory = dirname(fileURLToPath(import.meta.url));
 let table: string[][] | undefined;
 
+export function readOsRelease(): string {
+  try {
+    return readFileSync('/etc/os-release', 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 /** Rows of packages.tsv, read on first use from beside the installed CLI or from the root of a source checkout. */
 export function rows(): string[][] {
   if (table) return table;

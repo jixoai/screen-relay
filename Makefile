@@ -176,12 +176,13 @@ build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub
 test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test
 
-AUDIO_TEST_SRCS = src/engine/backends/windows/mix-converter.cpp
-AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp src/engine/backends/windows/mix-converter.hpp
+AUDIO_TEST_SRCS = $(if $(AUDIO_ENABLED),src/engine/backends/windows/mix-converter.cpp)
+AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp $(AUDIO_TEST_SRCS:.cpp=.hpp)
+AUDIO_TEST_PKGS = $(if $(AUDIO_ENABLED),libswresample)
 
 build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale libswresample) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale $(AUDIO_TEST_PKGS)) $(ENCODER_PLATFORM_LIBS)
 
 test-backend: build/backend-source-test
 	./build/backend-source-test

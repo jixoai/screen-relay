@@ -63,20 +63,18 @@ MixFormat mixConverterFormat(const WAVEFORMATEX& mix) {
   MixFormat format{};
   format.rate = mix.nSamplesPerSec;
   format.channels = mix.nChannels;
-  if (mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+  WORD tag = mix.wFormatTag;
+  if (tag == WAVE_FORMAT_EXTENSIBLE) {
     const auto* extensible = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(&mix);
     format.channel_mask = extensible->dwChannelMask;
-    const bool is_float = IsEqualGUID(extensible->SubFormat, ieee_float_subformat);
-    const bool is_pcm = IsEqualGUID(extensible->SubFormat, pcm_subformat);
-    if (is_float && mix.wBitsPerSample == 32) format.sample = MixSample::f32;
-    else if (is_pcm && mix.wBitsPerSample == 16) format.sample = MixSample::s16;
-    else if (is_pcm && mix.wBitsPerSample == 32) format.sample = MixSample::s32;
-    else throw std::runtime_error("the playback device uses an unsupported mix format");
-  } else if (mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT && mix.wBitsPerSample == 32) {
+    if (IsEqualGUID(extensible->SubFormat, ieee_float_subformat)) tag = WAVE_FORMAT_IEEE_FLOAT;
+    else if (IsEqualGUID(extensible->SubFormat, pcm_subformat)) tag = WAVE_FORMAT_PCM;
+  }
+  if (tag == WAVE_FORMAT_IEEE_FLOAT && mix.wBitsPerSample == 32) {
     format.sample = MixSample::f32;
-  } else if (mix.wFormatTag == WAVE_FORMAT_PCM && mix.wBitsPerSample == 16) {
+  } else if (tag == WAVE_FORMAT_PCM && mix.wBitsPerSample == 16) {
     format.sample = MixSample::s16;
-  } else if (mix.wFormatTag == WAVE_FORMAT_PCM && mix.wBitsPerSample == 32) {
+  } else if (tag == WAVE_FORMAT_PCM && mix.wBitsPerSample == 32) {
     format.sample = MixSample::s32;
   } else {
     throw std::runtime_error("the playback device uses an unsupported mix format");
@@ -179,28 +177,20 @@ class WasapiLoopback final : public AudioBackend {
     try {
       converter_ = std::make_unique<MixConverter>(mixConverterFormat(*mix));
     } catch (const std::exception& error) {
-      std::fprintf(stderr, "audio: %s; waiting\n", error.what());
       CoTaskMemFree(mix);
-      releaseStream();
-      return Endpoint::waiting;
+      return wait(error.what());
     }
     const HRESULT started = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                                 buffer_duration, 0, mix, nullptr);
     CoTaskMemFree(mix);
     if (FAILED(started)) {
-      std::fprintf(stderr, "audio: loopback initialization failed (0x%08lx); waiting\n", long(started));
-      releaseStream();
-      return Endpoint::waiting;
+      return wait("loopback initialization failed", started);
     }
     if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(capture_.GetAddressOf())))) {
-      std::fprintf(stderr, "audio: the playback device did not provide a capture client; waiting\n");
-      releaseStream();
-      return Endpoint::waiting;
+      return wait("the playback device did not provide a capture client");
     }
     if (FAILED(client_->Start())) {
-      std::fprintf(stderr, "audio: starting the loopback stream failed; waiting\n");
-      releaseStream();
-      return Endpoint::waiting;
+      return wait("starting the loopback stream failed");
     }
     return Endpoint::streaming;
   }
@@ -229,9 +219,7 @@ class WasapiLoopback final : public AudioBackend {
       }
       if (FAILED(next)) return failed(next);
     } catch (const std::exception& error) {
-      std::fprintf(stderr, "audio: %s; waiting\n", error.what());
-      releaseStream();
-      return Endpoint::waiting;
+      return wait(error.what());
     }
     return Endpoint::streaming;
   }
@@ -253,7 +241,17 @@ class WasapiLoopback final : public AudioBackend {
   }
 
   Endpoint fault(HRESULT result) {
-    std::fprintf(stderr, "audio: reading the playback stream failed (0x%08lx); waiting\n", long(result));
+    return wait("reading the playback stream failed", result);
+  }
+
+  Endpoint wait(const char* why, HRESULT result) {
+    char reason[128];
+    std::snprintf(reason, sizeof(reason), "%s (0x%08lx)", why, long(result));
+    return wait(reason);
+  }
+
+  Endpoint wait(const char* why) {
+    std::fprintf(stderr, "audio: %s; waiting\n", why);
     releaseStream();
     return Endpoint::waiting;
   }

@@ -31,33 +31,29 @@ class AudioSink {
 
   /// Delivers one block of interleaved stereo PCM, returning false when no audio callback is attached.
   bool deliver(const int16_t* pcm, size_t frames, uint64_t capture_us) {
-    AudioOutputCallback callback;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (!pcm_callback) return false;
-      callback = pcm_callback;
-      active.insert(std::this_thread::get_id());
-    }
-    const Active in_flight(*this);
-    callback(pcm, frames, capture_us);
-    return true;
+    return invoke(pcm_callback, pcm, frames, capture_us);
   }
 
   /// Reports one audio failure, returning false when no error callback is attached.
   bool fail(const std::string& message) {
-    AudioErrorCallback callback;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (!error_callback) return false;
-      callback = error_callback;
-      active.insert(std::this_thread::get_id());
-    }
-    const Active in_flight(*this);
-    callback(message);
-    return true;
+    return invoke(error_callback, message);
   }
 
  private:
+  template <typename Callback, typename... Args>
+  bool invoke(const Callback& attached, Args&&... args) {
+    Callback callback;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!attached) return false;
+      callback = attached;
+      active.insert(std::this_thread::get_id());
+    }
+    const Active in_flight(*this);
+    callback(std::forward<Args>(args)...);
+    return true;
+  }
+
   struct Active {
     explicit Active(AudioSink& owner) : sink(owner) {}
     ~Active() {

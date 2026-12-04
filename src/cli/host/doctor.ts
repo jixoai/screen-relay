@@ -9,7 +9,7 @@ import { loadConfig } from '../config.js';
 import { emit, Failure, formatDoctor } from '../output.js';
 import { DEFAULT_PORT, clearedCommand, isLinux, pulsePlugin, run, spawnCleared, which } from './common.js';
 import type { HostArgs } from './common.js';
-import { detectFamily, installCommand as packageCommand, packagesFor, type Family } from './packages.js';
+import { detectFamily, installCommand as packageCommand, packagesFor, readOsRelease, type Family } from './packages.js';
 import { stateDir } from './state.js';
 import { BACKEND_PROGRAMS, findEngine, installCommand, resolveBackend, startPulse, startXvfb, writeAudioConfig, xQuery } from './supervisor.js';
 import { engineEnvironment, engineWorkingDirectory, MSYS2_ROOT, msys2Fix, msys2Installation, windowsSessionId } from './windows.js';
@@ -85,6 +85,23 @@ function checkProgram(name: string, ok: boolean, detail: string, fix: string, le
   return { name, status: ok ? 'ok' : level, detail, fix: ok ? '' : fix };
 }
 
+async function withScratchProcesses(directory: string, probe: (start: Parameters<typeof startPulse>[0]) => Promise<void>): Promise<void> {
+  const children: ChildProcess[] = [];
+  try {
+    await probe((command, options) => {
+      const child = spawnCleared(command, { ...options, detached: true });
+      children.push(child);
+      return child;
+    });
+  } finally {
+    for (const child of children) {
+      if (child.pid) try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+      if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve));
+    }
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 export async function cmdDoctor(args: HostArgs): Promise<number> {
   const checks: Array<{ name: string; status: string; detail: string; fix: string }> = [];
   const check = (name: string, ok: boolean, detail: string, fix = '', level = 'fail') => {
@@ -114,7 +131,7 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
     const root = typeof process.getuid === 'function' && process.getuid() === 0;
     const sudo = root ? '' : 'sudo ';
     let family: Family | undefined;
-    if (linux) try { family = detectFamily(readFileSync('/etc/os-release', 'utf8')); } catch {}
+    if (linux) family = detectFamily(readOsRelease());
     const packageHint = (names: string[]) => family
       ? packageCommand(family, packagesFor(family, names), sudo)
       : `Install ${names.join(' ')} with your system package manager.`;
@@ -188,25 +205,16 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
       check('alsa pulse plugin', Boolean(plugin), plugin ?? 'not found', packageHint(['alsa-pulse']), 'warn');
       if (which('pulseaudio')) {
         const scratch = mkdtempSync(join(tmpdir(), 'relay-audio-'));
-        const children: ChildProcess[] = [];
-        try {
-          writeAudioConfig(scratch, 'private');
-          await startPulse((command, options) => {
-            const child = spawnCleared(command, { ...options, detached: true });
-            children.push(child);
-            return child;
-          }, scratch);
-          check('audio', true, 'private speaker, monitor, and microphone loaded', '', 'warn');
-        } catch (error) {
-          const failure = error instanceof Failure ? error : new Failure('component_failed', String(error));
-          check('audio', false, failure.message, 'Video still works without audio; read the pulseaudio output above.', 'warn');
-        } finally {
-          for (const child of children) {
-            if (child.pid) try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-            if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve));
+        await withScratchProcesses(scratch, async (start) => {
+          try {
+            writeAudioConfig(scratch, 'private');
+            await startPulse(start, scratch);
+            check('audio', true, 'private speaker, monitor, and microphone loaded', '', 'warn');
+          } catch (error) {
+            const failure = error instanceof Failure ? error : new Failure('component_failed', String(error));
+            check('audio', false, failure.message, 'Video still works without audio; read the pulseaudio output above.', 'warn');
           }
-          rmSync(scratch, { recursive: true, force: true });
-        }
+        });
       }
     }
     const free = await new Promise<boolean>((resolve) => {
@@ -219,27 +227,18 @@ export async function cmdDoctor(args: HostArgs): Promise<number> {
       if (x11 && which('Xvfb') && which('xauth') && which('xdpyinfo')) {
         const scratch = mkdtempSync(join(tmpdir(), 'relay-doctor-'));
         const auth = join(scratch, 'auth');
-        const children: ChildProcess[] = [];
         writeFileSync(auth, '');
-        try {
-          const display = await startXvfb((command, options) => {
-            const child = spawnCleared(command, { ...options, detached: true });
-            children.push(child);
-            return child;
-          }, auth);
-          const output = xQuery({ ...process.env, DISPLAY: display, XAUTHORITY: auth }, 'xdpyinfo');
-          const missing = ['XTEST', 'DAMAGE', 'XFIXES', 'MIT-SHM'].filter((extension) => !output.includes(extension));
-          check('X extensions', !missing.length, missing.length ? `missing ${missing.join(', ')}` : 'XTEST DAMAGE XFIXES MIT-SHM', 'Use the distribution Xvfb; MIT-SHM also needs SysV shared memory (shared IPC namespace).');
-        } catch (error) {
-          const failure = error instanceof Failure ? error : new Failure('component_failed', String(error));
-          check('X extensions', false, failure.message, failure.hint);
-        } finally {
-          for (const child of children) {
-            if (child.pid) try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-            if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve));
+        await withScratchProcesses(scratch, async (start) => {
+          try {
+            const display = await startXvfb(start, auth);
+            const output = xQuery({ ...process.env, DISPLAY: display, XAUTHORITY: auth }, 'xdpyinfo');
+            const missing = ['XTEST', 'DAMAGE', 'XFIXES', 'MIT-SHM'].filter((extension) => !output.includes(extension));
+            check('X extensions', !missing.length, missing.length ? `missing ${missing.join(', ')}` : 'XTEST DAMAGE XFIXES MIT-SHM', 'Use the distribution Xvfb; MIT-SHM also needs SysV shared memory (shared IPC namespace).');
+          } catch (error) {
+            const failure = error instanceof Failure ? error : new Failure('component_failed', String(error));
+            check('X extensions', false, failure.message, failure.hint);
           }
-          rmSync(scratch, { recursive: true, force: true });
-        }
+        });
       }
       const capLine = readFileSync('/proc/self/status', 'utf8').split(/\r?\n/).find((line) => line.startsWith('CapAmb:'))?.split(/\s+/)[1] ?? '0';
       check('ambient caps', BigInt(`0x${capLine}`) === 0n, capLine === '0' ? 'none' : `${capLine}: apps that inherit them crash on icons`, 'Start apps with `screen-relay run -- APP`, which clears them; the desktop and its menus already do.', 'warn');

@@ -47,44 +47,30 @@ std::unique_ptr<ClipboardBackend> makeClipboard(ClipboardChanged changed);
 #endif
 
 namespace {
+#ifdef RELAY_AUDIO
+#define RELAY_AUDIO_FACTORY(factory) factory
+#else
+#define RELAY_AUDIO_FACTORY(factory) nullptr
+#endif
 const Backend backends[] = {
 #ifdef RELAY_BACKEND_x11
   {"x11", x11::initializeNativeBackend, x11::makeCaptureSource, x11::makeInputBackend, x11::makeClipboard,
-#ifdef RELAY_AUDIO
-   linux_audio::makeAudioBackend
-#else
-   nullptr
-#endif
-  },
+   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_wayland
   {"wayland", wayland::initializeNativeBackend, wayland::makeCaptureSource, wayland::makeInputBackend, wayland::makeClipboard,
-#ifdef RELAY_AUDIO
-   linux_audio::makeAudioBackend
-#else
-   nullptr
-#endif
-  },
+   RELAY_AUDIO_FACTORY(linux_audio::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_windows
   {"windows", windows::initializeNativeBackend, windows::makeCaptureSource, windows::makeInputBackend, windows::makeClipboard,
-#ifdef RELAY_AUDIO
-   windows::makeAudioBackend
-#else
-   nullptr
-#endif
-  },
+   RELAY_AUDIO_FACTORY(windows::makeAudioBackend)},
 #endif
 #ifdef RELAY_BACKEND_macos
   {"macos", macos::initializeNativeBackend, macos::makeCaptureSource, macos::makeInputBackend, macos::makeClipboard,
-#ifdef RELAY_AUDIO
-   macos::makeAudioBackend
-#else
-   nullptr
-#endif
-  },
+   RELAY_AUDIO_FACTORY(macos::makeAudioBackend)},
 #endif
 };
+#undef RELAY_AUDIO_FACTORY
 }
 
 const Backend& defaultBackend() { return backends[0]; }
