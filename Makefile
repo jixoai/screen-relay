@@ -12,13 +12,14 @@ HAS_MACOS = $(filter macos,$(BACKENDS))
 AVAILABLE_BACKENDS = x11 wayland windows macos
 AUDIO_ENABLED = $(if $(filter 0,$(RELAY_AUDIO)),,1)
 AUDIO_PKGS_linux = $(if $(AUDIO_ENABLED),libpulse)
-AUDIO_SRCS = src/engine/backends/linux/audio.cpp
+AUDIO_SRCS = src/engine/backends/linux/audio.cpp src/engine/backends/windows/audio.cpp src/engine/backends/windows/mix-converter.cpp
 BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst $(AUDIO_PKGS_linux)
 BACKEND_DIR_x11 = linux/x11
 BACKEND_PKGS_wayland = wayland-client xkbcommon $(AUDIO_PKGS_linux)
 BACKEND_DIR_wayland = linux/wayland
 BACKEND_DIR_windows = windows
-BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt
+BACKEND_PKGS_windows = $(if $(AUDIO_ENABLED),libswresample libavutil)
+BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt $(if $(AUDIO_ENABLED),-lole32 -lmmdevapi -lavrt)
 BACKEND_FLAGS_windows = -DNOMINMAX -D_WIN32_WINNT=0x0A00
 BACKEND_DIR_macos = macos
 BACKEND_FLAGS_macos = -mmacosx-version-min=12.3 -Werror=unguarded-availability-new
@@ -175,11 +176,12 @@ build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub
 test-audio-hub: build/audio-hub-test
 	./build/audio-hub-test
 
-AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp
+AUDIO_TEST_SRCS = src/engine/backends/windows/mix-converter.cpp
+AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/windows/mix-converter.hpp
 
-build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
+build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale libswresample) $(ENCODER_PLATFORM_LIBS)
 
 test-backend: build/backend-source-test
 	./build/backend-source-test

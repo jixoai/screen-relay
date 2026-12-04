@@ -1,12 +1,15 @@
 #include "core/capture-source.hpp"
 #include "core/wait.hpp"
+#include "backends/macos/audio.hpp"
 #include "backends/macos/display.hpp"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -70,7 +73,7 @@ class PixelLock {
 class MacCapture;
 }
 
-/** Holds the latest retained ScreenCaptureKit CVPixelBuffer, failure state, and subscribed sources. */
+/** Holds the latest retained ScreenCaptureKit CVPixelBuffer, failure state, subscribed sources, and the audio sink. */
 struct CaptureState {
   explicit CaptureState(Display selected) : display(selected) {
     requireSurfaceSize(display.width, display.height);
@@ -85,10 +88,17 @@ struct CaptureState {
   std::vector<MacCapture*> sources;
   bool haveFrame = false;
   std::string failure;
+  std::mutex audio_mutex;
+  AudioOutputCallback audio_output;
+  AudioErrorCallback audio_error;
 
   void fail(const std::string& message);
+  void failAudio(const std::string& message);
   void checkDisplay();
   void frame(CMSampleBufferRef sample);
+  void audio(CMSampleBufferRef sample);
+  void setAudioSink(AudioOutputCallback output, AudioErrorCallback error);
+  void clearAudioSink();
 };
 
 namespace {
@@ -121,6 +131,7 @@ class SharedCapture {
     std::lock_guard<std::mutex> lock(state->mutex);
     return !state->failure.empty();
   }
+  const std::string& audioFailure() const { return audio_failure; }
   void start() {
     @autoreleasepool {
       auto contentResult = std::make_shared<ContentResult>();
@@ -150,6 +161,12 @@ class SharedCapture {
       config.showsCursor = NO;
       config.queueDepth = 4;
       config.minimumFrameInterval = kCMTimeZero;
+      if (@available(macOS 13.0, *)) {
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
+        config.excludesCurrentProcessAudio = YES;
+      }
       output = [[RelayCaptureOutput alloc] init];
       output->state = state;
       queue = dispatch_queue_create("relay.macos.capture", DISPATCH_QUEUE_SERIAL);
@@ -157,6 +174,12 @@ class SharedCapture {
       NSError* error = nil;
       if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error])
         throw std::runtime_error(errorMessage(error, "Adding screen capture output"));
+      if (@available(macOS 13.0, *)) {
+        audio_queue = dispatch_queue_create("relay.macos.audio", DISPATCH_QUEUE_SERIAL);
+        NSError* audioError = nil;
+        if (![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audio_queue error:&audioError])
+          audio_failure = errorMessage(audioError, "Adding desktop audio output");
+      }
       auto result = std::make_shared<StartResult>();
       SCStream* starting = stream;
       [stream startCaptureWithCompletionHandler:^(NSError* startError) {
@@ -188,7 +211,9 @@ class SharedCapture {
   SCStream* stream = nil;
   RelayCaptureOutput* output = nil;
   dispatch_queue_t queue = nil;
+  dispatch_queue_t audio_queue = nil;
   dispatch_source_t timer = nil;
+  std::string audio_failure;
   bool started = false;
 };
 
@@ -326,12 +351,80 @@ bool dirtyRects(id value, int width, int height, std::vector<DamageRect>& rects)
 }
 }
 
+/** Captures desktop audio from the shared ScreenCaptureKit stream on macOS 13 and later. */
+class MacAudio final : public AudioBackend {
+ public:
+  explicit MacAudio(AudioBackendConfig settings) : config(settings) {}
+  AudioCapabilities capabilities() const override {
+    AudioCapabilities audio;
+    audio.output = config.enable_output;
+    audio.microphone = false;
+    audio.mic_demand = false;
+    audio.loopback_mix = true;
+    audio.sample_rate = 48000;
+    return audio;
+  }
+  bool startOutput(AudioOutputCallback on_pcm, AudioErrorCallback on_error) override {
+    if (!config.enable_output) return false;
+    std::shared_ptr<SharedCapture> capture;
+    try {
+      capture = SharedCapture::shared();
+    } catch (const std::exception& error) {
+      if (on_error) on_error(error.what());
+      return false;
+    }
+    if (!capture->audioFailure().empty()) {
+      if (on_error) on_error(capture->audioFailure());
+      return false;
+    }
+    capture->state->setAudioSink(std::move(on_pcm), std::move(on_error));
+    shared = std::move(capture);
+    return true;
+  }
+  void stopOutput() override {
+    if (!shared) return;
+    shared->state->clearAudioSink();
+    shared.reset();
+  }
+  bool startMicDemand(MicDemandCallback) override { return false; }
+  void stopMicDemand() override {}
+  bool writeMicPcm(const int16_t*, size_t) override { return false; }
+  void flushMic() override {}
+ private:
+  AudioBackendConfig config;
+  std::shared_ptr<SharedCapture> shared;
+};
+
 void CaptureState::fail(const std::string& message) {
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!failure.empty()) return;
-  failure = message;
-  arrived.notify_all();
-  for (auto* source : sources) source->damaged({}, true);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!failure.empty()) return;
+    failure = message;
+    arrived.notify_all();
+    for (auto* source : sources) source->damaged({}, true);
+  }
+  failAudio(message);
+}
+
+void CaptureState::failAudio(const std::string& message) {
+  AudioErrorCallback report;
+  {
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    report = audio_error;
+  }
+  if (report) report(message);
+}
+
+void CaptureState::setAudioSink(AudioOutputCallback output, AudioErrorCallback error) {
+  std::lock_guard<std::mutex> lock(audio_mutex);
+  audio_output = std::move(output);
+  audio_error = std::move(error);
+}
+
+void CaptureState::clearAudioSink() {
+  std::lock_guard<std::mutex> lock(audio_mutex);
+  audio_output = nullptr;
+  audio_error = nullptr;
 }
 
 void CaptureState::checkDisplay() {
@@ -379,15 +472,100 @@ void CaptureState::frame(CMSampleBufferRef sample) {
   if (previous) CVPixelBufferRelease(previous);
 }
 
+void CaptureState::audio(CMSampleBufferRef sample) {
+  CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
+  const AudioStreamBasicDescription* format =
+      description ? CMAudioFormatDescriptionGetStreamBasicDescription(description) : nullptr;
+  if (!format || format->mFormatID != kAudioFormatLinearPCM || (format->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0)
+    return;
+  const bool floating = (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+  const bool signed16 = (format->mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 && format->mBitsPerChannel == 16;
+  const bool interleaved = (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0;
+  const uint32_t channels = format->mChannelsPerFrame;
+  if (channels < 1 || channels > 8 || (!floating && !signed16) || (floating && format->mBitsPerChannel != 32)) return;
+  size_t needed = 0;
+  if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+          sample, &needed, nullptr, 0, kCFAllocatorDefault, kCFAllocatorDefault,
+          kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, nullptr) != noErr ||
+      needed < sizeof(AudioBufferList))
+    return;
+  AudioBufferList* list = static_cast<AudioBufferList*>(std::malloc(needed));
+  if (!list) return;
+  CMBlockBufferRef block = nullptr;
+  const OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sample, nullptr, list, needed, kCFAllocatorDefault, kCFAllocatorDefault,
+      kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
+  struct BufferListGuard {
+    AudioBufferList* list;
+    CMBlockBufferRef block;
+    ~BufferListGuard() {
+      if (block) CFRelease(block);
+      std::free(list);
+    }
+  } guard{list, block};
+  if (status != noErr || list->mNumberBuffers == 0) return;
+  const size_t frames = static_cast<size_t>(CMSampleBufferGetNumSamples(sample));
+  const size_t sample_bytes = floating ? sizeof(float) : sizeof(int16_t);
+  if (frames == 0) return;
+  if (interleaved) {
+    if (!list->mBuffers[0].mData || list->mBuffers[0].mDataByteSize < frames * channels * sample_bytes) return;
+  } else {
+    if (list->mNumberBuffers < channels) return;
+    for (uint32_t channel = 0; channel < channels; ++channel)
+      if (!list->mBuffers[channel].mData || list->mBuffers[channel].mDataByteSize < frames * sample_bytes) return;
+  }
+  const auto read = [&](size_t frame, uint32_t channel) -> int16_t {
+    const AudioBuffer& buffer = list->mBuffers[interleaved ? 0 : channel];
+    const size_t offset = (interleaved ? frame * channels + channel : frame) * sample_bytes;
+    const auto* bytes = static_cast<const uint8_t*>(buffer.mData) + offset;
+    if (!floating) {
+      int16_t value;
+      std::memcpy(&value, bytes, sizeof value);
+      return value;
+    }
+    float value;
+    std::memcpy(&value, bytes, sizeof value);
+    return static_cast<int16_t>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+  };
+  std::vector<int16_t> pcm(frames * 2);
+  for (size_t frame = 0; frame < frames; ++frame) {
+    const int16_t left = read(frame, 0);
+    pcm[frame * 2] = left;
+    pcm[frame * 2 + 1] = channels > 1 ? read(frame, 1) : left;
+  }
+  AudioOutputCallback sink;
+  {
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    sink = audio_output;
+  }
+  if (!sink) return;
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  sink(pcm.data(), frames, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
+}
+
 std::unique_ptr<CaptureSource> makeCaptureSource() { return std::make_unique<MacCapture>(); }
+
+std::unique_ptr<AudioBackend> makeAudioBackend(const AudioBackendConfig& config) {
+  if (@available(macOS 13.0, *)) return std::make_unique<MacAudio>(config);
+  throw std::runtime_error("System audio capture needs macOS 13 or later");
+}
 }
 }
 
 @implementation RelayCaptureOutput
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
   (void)stream;
-  if (type != SCStreamOutputTypeScreen) return;
   @autoreleasepool {
+    if (@available(macOS 13.0, *)) {
+      if (type == SCStreamOutputTypeAudio) {
+        if (auto current = state.lock()) {
+          try { current->audio(sample); }
+          catch (const std::exception& error) { current->failAudio(error.what()); }
+        }
+        return;
+      }
+    }
+    if (type != SCStreamOutputTypeScreen) return;
     if (auto current = state.lock()) {
       try { current->frame(sample); }
       catch (const std::exception& error) { current->fail(error.what()); }

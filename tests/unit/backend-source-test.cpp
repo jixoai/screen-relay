@@ -1,4 +1,5 @@
 #include "backends/linux/audio.hpp"
+#include "backends/windows/mix-converter.hpp"
 #include "core/capture.hpp"
 #include "core/wait.hpp"
 #ifdef __APPLE__
@@ -11,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -515,6 +517,75 @@ static void watcherRebuildsOnReconnect() {
   require(watch.demanded(), "new cycle did not demand for a fetched stream");
 }
 
+static constexpr double tone_pi = 3.14159265358979323846;
+/// Goertzel coefficient for the 1 kHz bin of 48 kHz output.
+static constexpr double goertzel_1khz = 1.9828897227476208;
+/// Goertzel coefficient for the 3 kHz bin of 48 kHz output.
+static constexpr double goertzel_3khz = 1.8477590650225735;
+/// Goertzel power of one channel over the whole buffer at the bin the coefficient selects.
+static double tonePower(const std::vector<int16_t>& pcm, size_t channel, double coefficient) {
+  double previous = 0, before = 0;
+  for (size_t frame = 0; frame < pcm.size() / 2; ++frame) {
+    const double sample = double(pcm[frame * 2 + channel]) / 32768.0;
+    const double current = sample + coefficient * previous - before;
+    before = previous;
+    previous = current;
+  }
+  return previous * previous + before * before - coefficient * previous * before;
+}
+static void mixConverterConvertsFormats() {
+  const size_t six_channel_frames = 4410;
+  std::vector<float> six_channel(six_channel_frames * 6);
+  for (size_t frame = 0; frame < six_channel_frames; ++frame) {
+    const float value = float(0.25 * std::sin(2 * tone_pi * 1000 * double(frame) / 44100));
+    for (size_t channel = 0; channel < 6; ++channel) six_channel[frame * 6 + channel] = value;
+  }
+  relay::MixConverter multichannel({44100, 6, 0x3F, relay::MixSample::f32});
+  std::vector<int16_t> from_float;
+  for (size_t offset = 0; offset < six_channel_frames; offset += 1024) {
+    const size_t frames = std::min<size_t>(1024, six_channel_frames - offset);
+    const auto& pcm = multichannel.convert(reinterpret_cast<const uint8_t*>(six_channel.data() + offset * 6), frames);
+    from_float.insert(from_float.end(), pcm.begin(), pcm.end());
+  }
+  const auto& float_tail = multichannel.convert(nullptr, 0);
+  from_float.insert(from_float.end(), float_tail.begin(), float_tail.end());
+  const size_t float_frames = from_float.size() / 2;
+  require(float_frames >= 4736 && float_frames <= 4864, "44100 Hz six-channel float mix did not resample to 0.1 s at 48 kHz");
+  require(tonePower(from_float, 0, goertzel_1khz) > 10 * tonePower(from_float, 0, goertzel_3khz),
+          "44100 Hz six-channel float mix lost its 1 kHz tone");
+  require(tonePower(from_float, 1, goertzel_1khz) > 10 * tonePower(from_float, 1, goertzel_3khz),
+          "44100 Hz six-channel float mix is not stereo");
+
+  const size_t stereo_frames = 4800;
+  std::vector<int16_t> stereo(stereo_frames * 2);
+  for (size_t frame = 0; frame < stereo_frames; ++frame) {
+    const int16_t value = int16_t(8192 * std::sin(2 * tone_pi * 1000 * double(frame) / 48000));
+    stereo[frame * 2] = value;
+    stereo[frame * 2 + 1] = value;
+  }
+  relay::MixConverter plain({48000, 2, 0, relay::MixSample::s16});
+  std::vector<int16_t> from_s16;
+  for (size_t offset = 0; offset < stereo_frames; offset += 1024) {
+    const size_t frames = std::min<size_t>(1024, stereo_frames - offset);
+    const auto& pcm = plain.convert(reinterpret_cast<const uint8_t*>(stereo.data() + offset * 2), frames);
+    from_s16.insert(from_s16.end(), pcm.begin(), pcm.end());
+  }
+  const auto& s16_tail = plain.convert(nullptr, 0);
+  from_s16.insert(from_s16.end(), s16_tail.begin(), s16_tail.end());
+  const size_t s16_out = from_s16.size() / 2;
+  require(s16_out >= 4736 && s16_out <= 4864, "48000 Hz stereo s16 mix did not keep 0.1 s at 48 kHz");
+  require(tonePower(from_s16, 0, goertzel_1khz) > 10 * tonePower(from_s16, 0, goertzel_3khz),
+          "48000 Hz stereo s16 mix lost its 1 kHz tone");
+}
+static void mixConverterRejectsInvalidFormat() {
+  bool threw = false;
+  try {
+    relay::MixConverter invalid({48000, 0, 0, relay::MixSample::s16});
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "a mix format without channels was accepted");
+}
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -525,10 +596,11 @@ int main() {
     watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
     watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
     watcherExcludesCorkedInternalAndMeterStreams(); watcherRebuildsOnReconnect();
+    mixConverterConvertsFormats(); mixConverterRejectsInvalidFormat();
 #ifdef __APPLE__
     zeroCopyRefinementPreservesImage();
 #endif
-    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames and mic demand watcher passed");
+    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher and mix converter passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "backend source: %s\n", error.what()); return 1;
