@@ -1,8 +1,26 @@
 # screen-relay
 
-## 0.1.6
+## 0.2.0
 
 <!-- release:start -->
+
+### New Features
+
+- Added a **Python launcher** on PyPI, so `uvx screen-relay` runs the same CLI from Python tooling. It installs the matching npm release into a cache of its own and runs it with `node` (#127)
+
+### Improvements
+
+- The **Vercel Sandbox image** builds on the universal base image, so the prebuilt desktop also has Python 3.14 and `uv` next to Node.js (#128)
+
+### Contributors
+
+- @erulkey
+- @lahfir
+- @scotttrinh
+
+<!-- release:end -->
+
+## 0.1.6
 
 ### Bug Fixes
 
@@ -24,8 +42,6 @@
 
 - @ctate
 - @lahfir
-
-<!-- release:end -->
 
 ## 0.1.5
 
