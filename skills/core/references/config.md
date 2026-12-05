@@ -28,6 +28,12 @@ Precedence, highest first:
 | `server.tls_key` | none | Private key file | `SCREEN_RELAY_TLS_KEY` |
 | `server.ice_servers` | none | Up to 8 STUN, TURN or TURNS server URLs for WebRTC viewers, as a YAML list | `SCREEN_RELAY_ICE_SERVERS`, whitespace-separated |
 | `keyboard.layout` | `us` | Comma-separated XKB layout such as `fr,us` | `SCREEN_RELAY_KEYBOARD_LAYOUT` |
+| `audio.output` | `auto` | `auto` streams desktop audio to every viewer; `off` turns it off for every viewer and client | `SCREEN_RELAY_AUDIO_OUTPUT` |
+| `audio.mic` | `on-demand` | `on-demand` feeds the session microphone while a desktop app records; `off` turns it off for every viewer and client. Linux only. | `SCREEN_RELAY_AUDIO_MIC` |
+| `audio.background` | `continue` | `continue` keeps audio playing in a hidden viewer tab; `pause` pauses the viewer | `SCREEN_RELAY_AUDIO_BACKGROUND` |
+| `audio.echo_cancellation` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION` |
+| `audio.noise_suppression` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION` |
+| `audio.auto_gain_control` | `true` | `true` or `false`; a browser microphone default the viewer can change | `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` |
 | `backend` | Linux: `x11` when the engine has it, else `wayland`. macOS: `macos`. Windows: `windows` | `x11`, `wayland`, `macos` or `windows`; `--backend` overrides it | `SCREEN_RELAY_BACKEND` |
 | `desktop` | `xfce` (x11) or `foot` (wayland) | `xfce`, `none`, or a desktop command; defaults to `none` with `--display`; ignored on macOS and Windows, which start no desktop | `SCREEN_RELAY_DESKTOP` |
 
@@ -46,6 +52,15 @@ server:
   port: 8080
 keyboard:
   layout: us
+audio:
+  output: auto
+  mic: on-demand
+  background: continue
+  echo_cancellation: true
+  noise_suppression: true
+  auto_gain_control: true
 ```
+
+`audio.output: off` and `audio.mic: off` are authoritative: they turn desktop audio or the session microphone off for every viewer and client, and the microphone works on Linux only. The three processing keys are the browser microphone defaults each viewer can change locally. The `up` flags are `--audio-output`, `--mic`, and `--audio-background` for the string keys, and `--echo-cancellation`, `--noise-suppression`, and `--auto-gain-control` for the booleans, each boolean with a `--no-` form that turns its processing default off. `SCREEN_RELAY_AUDIO_ECHO_CANCELLATION`, `SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION`, and `SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL` take `true` or `false`.
 
 There is no live reload or resize. Run `screen-relay down`, edit the file, then run `screen-relay up -d`. With `--display`, `display.resolution` is ignored and `up` uses the existing display's size, with a warning. macOS ignores `display.resolution` the same way. Client commands use `SCREEN_RELAY_URL` and `SCREEN_RELAY_TOKEN_FILE` instead of the config file.

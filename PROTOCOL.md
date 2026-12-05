@@ -40,21 +40,28 @@ The server processes records in order and stops at the first record rejected dur
 | `/stream?take=1` | Works like `/stream`, and takes input from the current owner. |
 | `/stream?clipboard=1` | Works like `/stream` and also receives a clipboard notice when the desktop clipboard changes. |
 | `/stream?take=1&clipboard=1` | Works like `/stream?take=1` and also receives clipboard notices. The bundled viewer uses it when it takes control. |
+| `/stream?audio=1` | Works like `/stream` and also receives desktop audio as Opus. Use `audio=pcm` for 48 kHz stereo PCM16. |
+| `/stream?audio=pcm&video=0` | An audio-control socket with no video. It receives audio and sends input and microphone audio. It closes with code 4003 when input has another owner, and with code 4001 when a viewer takes control. |
+| `/stream?view=1&audio=pcm&video=0` | A read-only audio tap. It receives audio and sends no input or microphone audio. |
 | `/control` | Receives a control-ready message, then sends input and receives one response per request. Up to 32 replies can be queued. |
 | All | Use the `nsl1` subprotocol and binary messages. One WebSocket message contains one protocol message. A `/stream` connection without `?view=1`, or a `/control` connection, owns input and blocks `POST /input`. |
 
+A `/stream` query is a list of flags joined with `&`, each at most once and in this order: `view=1` or `take=1`, then `clipboard=1`, then `audio=1` or `audio=pcm`, then `video=0`. The engine rejects any other key or value, a repeated flag, flags out of this order, `view=1` with `take=1`, `view=1` with `clipboard=1`, and `video=0` without `audio=1` or `audio=pcm`. For example, `/stream?take=1&clipboard=1&audio=1` and `/stream?view=1&audio=pcm&video=0` are accepted, while `/stream?audio=pcm&view=1` is rejected. `audio=1` selects Opus, `audio=pcm` selects 48 kHz stereo PCM16, and `video=0` turns off video for the socket.
+
 A `/stream?view=1` connection watches without owning input, so `POST /input` and the CLI keep working while it is connected. The server ignores input messages sent on it. To take input, close the connection and open `/stream?take=1`.
 
-The engine admits up to four `/stream` connections, with one input owner at a time.
+The engine admits up to four `/stream` connections, with one input owner at a time. An audio socket, including a read-only audio tap, uses one of the four slots.
 
 | Connection | Result |
 | --- | --- |
 | `/stream?view=1` | Opens if a viewer slot is available. No change to input ownership. |
 | `/stream` | Opens and owns input if a viewer slot is available and input has no owner. |
 | `/stream?take=1` | Opens and owns input if a viewer slot is available or the current owner is a viewer it can replace. The previous input owner closes with code 4001 and reason `taken`. |
+| `/stream?audio=pcm&video=0` | Opens and owns input if a viewer slot is available and input has no owner. If input has another owner, it opens and closes with code 4003 and reason `busy`. |
+| `/stream?view=1&audio=pcm&video=0` | Opens if a viewer slot is available. No change to input ownership. |
 | `/control` | Opens and owns input if input has no owner. Otherwise it opens and closes with code 4003 and reason `busy`. |
 
-Adding `clipboard=1` to a supported stream URL does not change these rules. A refused `/stream` connection fails its WebSocket handshake, while a refused `/control` connection opens and closes with code 4003 and reason `busy` so a client can tell it apart from an unreachable engine. Held keys and buttons are released when a connection loses input. A browser that loses input to a takeover reconnects with `?view=1`.
+Adding `clipboard=1` to a supported stream URL does not change these rules. A refused `/stream` connection fails its WebSocket handshake, except an audio-control socket, which opens and closes with code 4003 and reason `busy` when input has another owner. A refused `/control` connection also opens and closes with code 4003 and reason `busy`, so a client can tell it apart from an unreachable engine. Held keys and buttons are released when a connection loses input. A browser that loses input to a takeover reconnects with `?view=1`.
 
 When the session has a token, offer both `nsl1` and `bearer.TOKEN` as subprotocols; the server selects `nsl1`. Do not put the token in a request URL.
 
@@ -71,6 +78,8 @@ A single-connection grant opens one connection, a WebSocket or a WebRTC session.
 | `watch` | `/stream?view=1`, and a view-only WebRTC session. |
 | `control` | `/stream`, `/stream?take=1`, `/stream?view=1`, `/control`, and a WebRTC session that can send input, or a view-only session with `POST /rtc?view=1`. |
 
+Audio follows the scope. A watch grant that opens a stream with an `audio=` flag receives desktop audio output and never sends microphone audio. A control grant sends microphone audio only while it owns input.
+
 A grant never opens a URL with `clipboard=1`, and a WebRTC session opened with a grant receives no clipboard notices on its `events` data channel. The HTTP endpoints that accept a grant are `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. A grant can end only the WebRTC session it created; any other session returns HTTP 403 `forbidden`. Every other HTTP request, including `/clipboard`, `/input`, `/screenshot.png`, `/capabilities`, `/metrics`, and `/grants`, still needs the session token. Grant connections share up to three browser slots. One of the four browser slots is reserved for a connection that uses the session token.
 
 A grant can open connections until it ends. It ends when its lifetime runs out, or when you send `DELETE /grants/ID` with the session token, which returns 200. The engine then closes the connections opened with that grant and refuses new ones. Connections opened with the session token or another grant stay open. The engine keeps at most 32 active grants in memory. A request to create a grant returns HTTP 503 `grant_limit` when that limit is reached, HTTP 400 `invalid_ttl` when the requested lifetime is outside 1 to 3600 whole seconds, HTTP 400 `invalid_connections` when `connections` is anything but `1` or appears twice, or HTTP 400 `invalid_query` when a query parameter is 64 characters or longer. If two connections with an unused single-connection grant arrive at once, the one that opens second is refused: a WebSocket closes with code `1008` and reason `grant used`, and a WebRTC offer returns HTTP 401 `unauthorized`. Stopping the session ends them all. A live WebSocket closed because its grant ended receives close code `1008` with reason `grant ended`. A WebRTC session closed because its grant ended has no WebSocket close code; its peer connection closes.
@@ -86,7 +95,7 @@ Every message starts with this 20-byte header.
 | 0 | 4 bytes | ASCII `NSL1`. |
 | 4 | 1 byte | Version: `1`. |
 | 5 | 1 byte | Message type from the table below. |
-| 6 | 2 bytes | Flags: zero except frame bit 0, which marks a keyframe. |
+| 6 | 2 bytes | Flags: zero except bit 0, which marks a keyframe on a video frame and PCM16 on an audio message. |
 | 8 | 4 bytes | Nonzero generation, incremented for each connection. |
 | 12 | 4 bytes | Sequence; meaning depends on message type. |
 | 16 | 4 bytes | Payload length in bytes. |
@@ -100,6 +109,39 @@ Every message starts with this 20-byte header.
 | 5 | Server to `/control` | One status byte: 0 accepted, 1 invalid, 2 unsupported. Sequence echoes the request ID. A status of 0 does not report a later backend failure. |
 | 6 | Server to `/stream` | Width, height, hotspot X, and hotspot Y (2 bytes each), followed by straight-alpha RGBA pixels row by row. Sequence is zero. No ACK is needed. |
 | 7 | Server to a `/stream` opened with `clipboard=1` | Clipboard notice: the desktop clipboard changed, including changes from `POST /clipboard`. Empty payload, sequence zero, no ACK. Read the text with `GET /clipboard`. |
+| 8 | Server to an audio `/stream` | Desktop audio. Sequence starts at 1 for each socket. Payload is an 8-byte big-endian steady-clock time in microseconds, then one 20 ms frame: an Opus packet, or 3840 bytes of interleaved 48 kHz stereo s16le PCM. Header flags bit 0 set means PCM16, and clear means Opus. No ACK. Nothing is sent during silence, which starts after five silent 20 ms frames. |
+| 9 | An audio `/stream` to server | Microphone audio. Sequence starts at 1 and increases; the server accepts any value. Payload is one mono Opus packet or mono 48 kHz s16le PCM, at most 3840 bytes (40 ms of PCM). Header flags bit 0 set means PCM16, and clear means Opus. The server drops it unless the socket owns input, and closes the socket when the payload is larger than 3840 bytes or a PCM payload has an odd length. |
+| 10 | Server to an audio `/stream` | Audio state. Flags and sequence are zero. Payload is 3 bytes: one byte of state bits, then a 2-byte unsigned big-endian revision. The revision is one counter for the whole session, shared with WebRTC viewers; it starts at 1, increases when the state changes, and skips 0 when it wraps. Every message carries the complete state. The server sends it first on every audio socket. |
+| 11 | An audio `/stream` to server | Track mask. Flags and sequence are zero. Payload is 1 byte. |
+
+Types 8 through 11 exist only on `/stream` sockets opened with `audio=1` or `audio=pcm`. A `/stream` socket without `audio=` and every `/control` socket never receive them, and their inbound messages stay limited to 36 bytes. An audio socket accepts inbound messages up to 3860 bytes, the header plus the largest microphone payload. A client waits for type 10 before it sends type 9 or type 11.
+
+Type 10 starts with one byte of state bits.
+
+| Bit | Value | State | Meaning |
+| ---: | ---: | --- | --- |
+| 0 | 1 | Output | Desktop audio output is available. |
+| 1 | 2 | Microphone | Session microphone input is available. Always clear on view-only and watch connections. |
+| 2 | 4 | Mic demand | A desktop app is recording from the session microphone. Set only on the socket that owns input. |
+| 3 | 8 | Loopback mix | Captured output is the host's own mix, as on macOS, Windows, and an attached Linux `--display` session. A viewer on the same machine starts muted. |
+| 4 | 16 | Background continue | The host default for `audio.background` is `continue`. |
+| 5 | 32 | Echo cancellation | The host default asks browsers for echo cancellation. |
+| 6 | 64 | Noise suppression | The host default asks browsers for noise suppression. |
+| 7 | 128 | Auto gain control | The host default asks browsers for auto gain control. |
+
+Type 11 is a one-byte mask.
+
+| Bit | Value | Mask bit | Meaning |
+| ---: | ---: | --- | --- |
+| 0 | 1 | Video | Clear suspends video delivery on that socket without closing it. Set resumes video with a fresh keyframe. |
+| 1 | 2 | Audio | Clear stops type 8 messages on that socket. Set resumes them. |
+| 2 | 4 | Release input | Gives up input ownership. A hidden browser tab with an idle microphone sends it to stop holding input. |
+
+Only the socket that owns input has its type 9 messages accepted. Taking control or disconnecting stops microphone input at once.
+
+A WebRTC session carries the same desktop audio on its own Opus track. The track also sends microphone audio when the session controls input, and only receives when the session is view-only. Types 10 and 11 travel on the `events` data channel inside the same 20-byte header.
+
+`/stream?audio=pcm&video=0` is a `/stream` socket, not `/control`: it receives no type 4 `controlReady` and no type 5 `inputResponse`. Type 10 arrives first, and its header generation is the connection generation. Send input as type 3 with sequence 0 and that generation, the same as any `/stream` socket. If input has another owner, the socket closes with code 4003 and reason `busy`. When a viewer takes control, it closes with code 4001 and reason `taken`. `/stream?view=1&audio=pcm&video=0` is a read-only audio tap.
 
 | Rule | Detail |
 | --- | --- |
@@ -110,3 +152,16 @@ Every message starts with this 20-byte header.
 | Cursor | At most 256 by 256 pixels, with the hotspot inside the image. Eight zero bytes restore the local arrow; a transparent image hides the cursor. The cursor does not follow pointer jumps made by the desktop. |
 | Disconnect | Held input is released. Reconnecting does not replay requests. |
 | Clipboard | Only a `/stream` opened with `clipboard=1` receives type 7, so a client that rejects unknown types keeps working. Several changes close together can arrive as one notice, and one change can arrive as more than one. |
+
+## Capabilities
+
+`GET /capabilities` keeps `audio` as a boolean and adds `audio_info`, an object with these fields.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `output` | boolean | Desktop audio output is available. |
+| `microphone` | boolean | Session microphone input is available. |
+| `mic_demand` | boolean | The engine can tell when a desktop app starts or stops recording from the session microphone. Live demand arrives only in type 10. |
+| `loopback_mix` | boolean | Captured output is the host's own mix. |
+| `codecs` | string array | `"opus"` or `"pcm-s16le"`. |
+| `sample_rate` | number | `48000`. |

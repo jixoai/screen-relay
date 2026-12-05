@@ -1,4 +1,4 @@
-import { cmdClick, cmdClipboard, cmdInput, cmdKey, cmdMove, cmdScreenshot, cmdScroll, cmdType } from './client.js';
+import { cmdAudio, cmdClick, cmdClipboard, cmdInput, cmdKey, cmdMove, cmdScreenshot, cmdScroll, cmdType, parseDuration } from './client.js';
 import { BACKENDS, allowedOrigins, encoderName, iceServerHasCredentials, iceServerSpec } from './config.js';
 import { cmdDoctor } from './host/doctor.js';
 import { cmdDown, cmdLogs, cmdRun, cmdStatus, cmdUp, COMPONENTS } from './host/session_commands.js';
@@ -177,6 +177,42 @@ export const commands: Record<string, Command> = {
     validate: (args) => args.action === 'get' && (args.text !== undefined || args.stdin) ? 'screen-relay clipboard get takes no text'
       : args.action === 'set' ? textSource('text')(args) : undefined,
     run: cmdClipboard,
+  },
+  audio: {
+    summary: 'Record desktop audio or play audio into the session microphone', group: 'Control', runsOn: 'client', usageTail: '<command> <file>',
+    arguments: [
+      { name: 'action', type: 'string', valueHint: '<command>', summary: 'Record or inject', required: true, acceptedValues: ['record', 'inject'] },
+      { name: 'file', type: 'string', valueHint: '<file>', summary: 'WAV file to write or read, or - for stdout or stdin', required: true },
+    ],
+    options: [...client,
+      { name: 'duration', type: 'string', valueHint: '<DURATION>', summary: 'Record for this long, such as 500ms, 3s, or 2m', validate: (value) => parseDuration(value) !== undefined },
+      { name: 'format', type: 'string', valueHint: '<FORMAT>', summary: 'Read the input as wav or pcm-s16le', acceptedValues: ['wav', 'pcm-s16le'] },
+    ],
+    subcommands: [
+      { name: 'record', summary: 'Save desktop audio as a WAV file', examples: example('Record 5 seconds of desktop audio', 'screen-relay audio record clip.wav --duration 5s'), resultSchema: { audio: { path: 'string', bytes: 'number', durationMs: 'number', sampleRate: 'number', channels: 'number' }, outcome: 'recorded' } },
+      { name: 'inject', summary: 'Play a WAV or raw PCM file into the session microphone', examples: example('Play an audio file into the microphone', 'screen-relay audio inject prompt.wav'), resultSchema: { audio: { durationMs: 'number', format: 'string' }, outcome: 'injected' } },
+    ],
+    examples: [
+      { description: 'Record 5 seconds of desktop audio', command: 'screen-relay audio record clip.wav --duration 5s' },
+      { description: 'Play an audio file into the microphone', command: 'screen-relay audio inject prompt.wav' },
+      { description: 'Play raw mono 48 kHz PCM', command: 'screen-relay audio inject voice.raw --format pcm-s16le' },
+    ],
+    notes: [
+      'record writes a 48 kHz stereo 16-bit WAV from a read-only audio tap, so it does not take control. Silence is recorded as zero samples.',
+      'inject owns input while it plays and exits after the audio has played. It fails with busy while a viewer holds control. Microphone input works on Linux sessions only.',
+      'inject takes 16-bit PCM WAV at 48000 Hz, mono or stereo, or raw mono 48 kHz PCM with --format pcm-s16le. Convert other files first, for example with ffmpeg -i in.mp3 -ar 48000 -ac 1 -c:a pcm_s16le out.wav.',
+      'Use - to write WAV to stdout (record) or read from stdin (inject). WAV stdout cannot be combined with --json.',
+    ],
+    validate(args) {
+      if (args.action === 'record') {
+        if (args.duration === undefined) return 'screen-relay audio record needs --duration';
+        if (args.format !== undefined) return '--format only applies to screen-relay audio inject';
+        if (args.file === '-' && args.json) return 'WAV stdout cannot be combined with --json';
+      }
+      if (args.action === 'inject' && args.duration !== undefined) return '--duration only applies to screen-relay audio record';
+      return undefined;
+    },
+    run: cmdAudio,
   },
   skills: {
     summary: 'Read the agent skills shipped with this CLI', group: 'Machine', runsOn: 'anywhere', usageTail: '<command> [name]',

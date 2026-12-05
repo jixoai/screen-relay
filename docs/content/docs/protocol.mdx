@@ -72,6 +72,44 @@ WebRTC uses the servers from `server.ice_servers` or `--ice-server`. The flow is
 
 Each WebRTC session has an `events` data channel that carries cursor updates and viewer ACKs. A session opened with the session token also receives clipboard notices. A WebRTC viewer sends input over its `input` data channel while no other client owns input. A watch grant opens a view-only session, a control grant opens a session that can send input, and a grant-backed WebRTC session closes when its grant expires or is revoked. A failed offer returns `400` or `503` with an `error` field. The [Errors](#errors) table lists the reasons.
 
+## Audio streams
+
+A `/stream` socket with `audio=1` receives desktop audio as Opus. Use `audio=pcm` instead for 48 kHz stereo PCM16. Add `video=0` with `audio` to turn off video for that socket. Write the `/stream` flags at most once each and in this order: `view=1` or `take=1`, then `clipboard=1`, then `audio=1` or `audio=pcm`, then `video=0`. The engine rejects any other key or value, a repeated flag, flags out of this order, `view=1` with `take=1`, `view=1` with `clipboard=1`, and `video=0` without `audio=1` or `audio=pcm`. For example, `/stream?view=1&audio=pcm&video=0` is accepted and `/stream?audio=pcm&view=1` is rejected.
+
+Audio uses these message types on the stream:
+
+| Type | Direction | Payload |
+| ---: | --- | --- |
+| 8 | Server to client | Desktop audio. An 8-byte big-endian steady-clock time in microseconds, then one 20 ms frame: an Opus packet, or 3840 bytes of interleaved 48 kHz stereo PCM16. Header flags bit 0 set means PCM16, and clear means Opus. Sequence starts at 1 for each socket. No ACK. Nothing is sent during silence, which starts after five silent 20 ms frames. |
+| 9 | Client to server | Microphone audio. One mono Opus packet or mono 48 kHz PCM16, at most 3840 bytes. Header flags bit 0 set means PCM16, and clear means Opus. Sequence starts at 1 and increases; the server accepts any value. Dropped unless the socket owns input. A larger payload, or PCM with an odd length, closes the socket. |
+| 10 | Server to client | Audio state. 3 bytes: state bits, then a 2-byte unsigned big-endian revision. Flags and sequence are zero. Sent first on every audio socket. |
+| 11 | Client to server | Track mask. 1 byte. Flags and sequence are zero. |
+
+Type 10 byte 0 holds these state bits:
+
+| Bit | Value | Meaning |
+| ---: | ---: | --- |
+| 0 | 1 | Desktop audio output is available. |
+| 1 | 2 | Session microphone input is available. Always clear on view-only and watch connections. |
+| 2 | 4 | A desktop app is recording from the session microphone. Set only on the socket that owns input. |
+| 3 | 8 | Captured output is the host's own mix, as on macOS, Windows, and an attached Linux `--display` session, so a viewer on the same machine starts muted. |
+| 4 | 16 | The host default for `audio.background` is `continue`. |
+| 5 | 32 | The host default asks browsers for echo cancellation. |
+| 6 | 64 | The host default asks browsers for noise suppression. |
+| 7 | 128 | The host default asks browsers for auto gain control. |
+
+Each type 10 message carries the complete state. The revision is one counter for the whole session, shared with WebRTC viewers: it starts at 1, increases when the state changes, and skips 0 when it wraps.
+
+Type 11 is a one-byte mask. Bit 0 (`1`) is video: clear suspends video delivery on that socket without closing it, and set resumes video with a fresh keyframe. Bit 1 (`2`) is audio: clear stops type 8 messages on that socket, and set resumes them. Bit 2 (`4`) is release input: the socket gives up input ownership, which a hidden browser tab with an idle microphone uses to stop holding input.
+
+Only the socket that owns input has its type 9 messages accepted. A watch grant that opens a stream with an `audio=` flag receives desktop audio and never sends microphone audio. A control grant sends microphone audio only while it owns input. Taking control or disconnecting stops microphone input at once. A client waits for type 10 before it sends type 9 or type 11.
+
+Types 8 through 11 exist only on sockets opened with `audio=1` or `audio=pcm`. A `/stream` socket without `audio=` and every `/control` socket never receive them, and their inbound messages stay limited to 36 bytes. An audio socket accepts inbound messages up to 3860 bytes.
+
+A WebRTC session carries the same desktop audio on its own Opus track. The track also sends microphone audio when the session controls input, and only receives when the session is view-only. Types 10 and 11 travel on the `events` data channel inside the same 20-byte header.
+
+`/stream?audio=pcm&video=0` is an audio-control socket. It uses `/stream` rules, not `/control` ones. It receives no type 4 `controlReady` or type 5 `inputResponse`. Type 10 arrives first with the connection generation. Send input as type 3 with sequence 0 and that generation. It closes with code 4003 when input has another owner and code 4001 when a viewer takes control. `/stream?view=1&audio=pcm&video=0` is a read-only audio tap. An audio socket uses one of the four stream slots.
+
 ## Endpoints
 
 When the session has a token, the endpoints that return session data require the session token, except that a grant's `token` also works on `GET /rtc/config`, `POST /rtc`, `DELETE /rtc/session`, and `DELETE /rtc/sessions/ID`. The WebSocket endpoints accept the session token or a grant's `token`.
@@ -89,10 +127,10 @@ When the session has a token, the endpoints that return session data require the
 | `POST` | <span id="post-grants" />`/grants/watch`, `/grants/control` | Creates a [grant](/docs/remote-access#grants): a credential limited to watching, or to watching and input. Add `?ttl=SECONDS`, up to 3600, which is also the default, and `connections=1` for a grant that opens one connection. Returns `id`, `token`, `expires_in`, `scope`, and `connections` for a single-connection grant, as JSON. |
 | `DELETE` | <span id="delete-grants" />`/grants/ID` | Revokes the grant with that `id` and closes the connections opened with it. Returns 200. |
 | `GET` | `/`, `/index.html`, `/viewer.js` | Serves the viewer. |
-| WebSocket | `/stream` | Streams video and cursor images when supported. With no query parameter, it claims idle input. Use `?view=1` to watch without input or `?take=1` to take input from the current owner, which closes with code 4001. Add `clipboard=1` to a claiming or takeover stream to receive clipboard notices. |
+| WebSocket | `/stream` | Streams video and cursor images when supported. With no query parameter, it claims idle input. Use `?view=1` to watch without input or `?take=1` to take input from the current owner, which closes with code 4001. Add `clipboard=1` to a claiming or takeover stream to receive clipboard notices. Add `audio=1` for Opus or `audio=pcm` for 48 kHz stereo PCM16, and `video=0` with `audio` for an audio-only socket. `/stream?audio=pcm&video=0` sends microphone audio and input; it closes with code 4003 when input has another owner and code 4001 when a viewer takes control. |
 | WebSocket | `/control` | Sends input and receives a response for each event, without video. It can run next to a view-only `/stream`, and closes with code 4001 when a viewer takes control or code 4003 when it connects while input is owned. |
 
-`/capabilities` also reports `encoder`, the name of the active encoder; `hardware_encoder`; `encoder_state`, one of `uninitialized`, `probing`, `hardware_active`, `hardware_degraded`, `software_active`, or `failed`; `rtc`, which is `true` when the engine offers WebRTC; `ice_servers`, the number of configured STUN and TURN servers; and `transfer_tier`, one of `zero_copy`, `dirty_upload`, `full_upload`, or `software`, which names how captured frames reach the encoder.
+`/capabilities` reports `audio`, a boolean, and `audio_info`, an object with `output`, `microphone`, `mic_demand`, and `loopback_mix` booleans, `codecs`, an array of `"opus"` or `"pcm-s16le"`, and `sample_rate`, which is 48000. `mic_demand` says whether the engine can tell when a desktop app starts or stops recording from the session microphone; live demand arrives in type 10 on the stream. It also reports `encoder`, the name of the active encoder; `hardware_encoder`; `encoder_state`, one of `uninitialized`, `probing`, `hardware_active`, `hardware_degraded`, `software_active`, or `failed`; `rtc`, which is `true` when the engine offers WebRTC; `ice_servers`, the number of configured STUN and TURN servers; and `transfer_tier`, one of `zero_copy`, `dirty_upload`, `full_upload`, or `software`, which names how captured frames reach the encoder.
 
 The viewer HTML is served with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so another site cannot embed it and forward clicks to the desktop.
 
