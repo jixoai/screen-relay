@@ -6,10 +6,16 @@
 
 ### New Features
 
+- Added **audio**: a session streams the desktop's sound to the viewer, and `screen-relay audio record` saves it to a WAV file (#132, #133, #134)
+- Added **microphone input**: the viewer sends its microphone when a desktop app records, and `screen-relay audio inject` plays a file into the session microphone (#134, #135)
+- Added **audio settings**: `audio.*` in `config.yaml`, `up` flags such as `--audio-output` and `--mic`, and matching environment variables (#135)
 - Added a **Python launcher** on PyPI, so `uvx screen-relay` runs the same CLI from Python tooling. It installs the matching npm release into a cache of its own and runs it with `node` (#127)
 
 ### Improvements
 
+- **Desktop audio** is captured by a PulseAudio daemon that each Linux session owns, on macOS 13 and later without a driver, and by WASAPI on Windows (#133)
+- The **viewer** keeps audio playing while its tab is hidden and suspends the video instead of dropping the connection (#134)
+- The **Node SDK** streams live PCM16 audio and carries the same record and inject helpers as the CLI (#135)
 - The **Vercel Sandbox image** builds on the universal base image, so the prebuilt desktop also has Python 3.14 and `uv` next to Node.js (#128)
 
 ### Contributors
