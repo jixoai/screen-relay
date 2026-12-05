@@ -3,7 +3,7 @@
 # repository root:
 #   docker build -f images/vercel-sandbox/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) .
-ARG BASE_IMAGE=vcr.vercel.com/vercel/sandbox/node:24
+ARG BASE_IMAGE=vcr.vercel.com/vercel/sandbox/universal:latest
 FROM ${BASE_IMAGE}
 
 USER root
