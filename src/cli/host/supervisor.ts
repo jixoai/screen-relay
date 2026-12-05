@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { createClient } from '../../sdk/index.js';
 import { BACKENDS, backendValue } from '../config.js';
+import { screenResolution } from '../format.js';
 import { Failure, nextFor, sessionCommand } from '../output.js';
 import { engineDirectory, HostArgs, isLinux, LAUNCHER_DIR, run, spawnCleared, which } from './common.js';
 import { cleanupWaylandRuntime, identity, SessionData, sweep, tail, writeSession } from './state.js';
@@ -383,13 +384,18 @@ export class Session {
       try {
         const message = JSON.parse(line);
         if (message.ready === true && message.pid === pid) {
-          const image = Buffer.from(await createClient({
+          const client = createClient({
             url: where.url, token: where.token ?? undefined, certificate: where.certificate ?? undefined, connect: where.connect ?? undefined, timeout: 3000, signal: this.args.signal,
-          }).screenshot());
+          });
+          const image = Buffer.from(await client.screenshot());
           if (!image.subarray(0, 8).equals(PNG)) return false;
           if (this.args.display || attaches(this.data.backend)) {
             if (image.length < 24) return false;
-            this.save({ resolution: `${image.readUInt32BE(16)}x${image.readUInt32BE(20)}` });
+            let resolution = `${image.readUInt32BE(16)}x${image.readUInt32BE(20)}`;
+            try {
+              resolution = screenResolution(await client.capabilities()) ?? resolution;
+            } catch {}
+            this.save({ resolution });
           }
           return true;
         }

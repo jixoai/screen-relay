@@ -628,6 +628,8 @@ size_t StreamHub::subscriberCount() const {
 
 CaptureStats StreamHub::stats() const { return capture_.stats(); }
 
+std::pair<int, int> StreamHub::dimensions() const { return capture_.dimensions(); }
+
 std::string StreamHub::error() const { return capture_.error(); }
 
 std::string StreamHub::profileLevelId() const { return capture_.stats().profile_level_id; }
