@@ -21,6 +21,7 @@ screen-relay install            # system packages and the engine build (first ti
 - **Scripts and agents:** `screen-relay install --yes` skips the confirmation. At a terminal, `install` asks before it installs packages.
 - **Wayland:** `screen-relay install --backend wayland`. The default backend on Linux is X11.
 - **Client only:** the npm install alone is enough to control a session on another machine.
+- **Python tools:** `uvx screen-relay` runs the same CLI through the `screen-relay` launcher on PyPI. It still needs Node 22 or newer, because it installs the npm package into a local cache and runs it with `node`.
 
 Requirements, backends, and Windows are covered in [Getting started](https://screen-relay.dev/docs/getting-started).
 
