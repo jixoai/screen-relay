@@ -424,12 +424,20 @@ bool parseConfig(int argc, char** argv, Config& config) {
       throw std::runtime_error("Bitrate must be an integer from 250000 to 100000000 bits per second");
     return value;
   };
+  const auto choice = [](const std::string& option, const std::string& value, const char* enabled, const char* disabled) {
+    if (value == enabled) return true;
+    if (value == disabled) return false;
+    throw std::runtime_error(option + " must be " + enabled + " or " + disabled);
+  };
   for (int i = 1; i < argc; ++i) {
     const std::string option = argv[i];
     if (option == "--help") {
       std::cout << "Usage: relay-engine [--bind ADDRESS] [--port PORT] [--viewer-dir DIR]\n"
                    "  [--backend NAME] [--output NAME] [--encoder auto|x264|NAME] [--check]\n"
                    "  [--ice-server URL]... [--ice-servers-file FILE]\n"
+                   "  [--audio-output auto|off] [--mic on-demand|off] [--audio-attached]\n"
+                   "  [--audio-background continue|pause] [--echo-cancellation on|off]\n"
+                   "  [--noise-suppression on|off] [--auto-gain-control on|off]\n"
                    "  [--fps N] [--bitrate-min BPS] [--bitrate-start BPS] [--bitrate-max BPS]\n"
                    "  [--token-file FILE [--public-origin https://HOST[:PORT]]\n"
                    "    [--allow-origin ORIGIN[,...]]]\n"
@@ -443,6 +451,9 @@ bool parseConfig(int argc, char** argv, Config& config) {
                    "origin is a lowercase https://HOST[:PORT] origin, or http://localhost[:PORT] or\n"
                    "http://127.0.0.1[:PORT] for a page served on the machine itself.\n"
                    "--check initializes the backend and exits without starting capture or the server.\n"
+                   "Audio defaults: output auto, mic on-demand, background continue, echo cancellation, noise\n"
+                   "suppression and auto gain control on; --audio-attached marks a session attached to an\n"
+                   "existing desktop.\n"
                    "Attach to DISPLAY using the caller's XAUTHORITY. Defaults: 127.0.0.1:8080, 60 fps,\n"
                    "encoder auto, 1000000/8000000/40000000 bps.\n"
                    << "Compiled backends: " << backendNames() << '\n';
@@ -451,11 +462,18 @@ bool parseConfig(int argc, char** argv, Config& config) {
     if (option == "--behind-tls-proxy") { config.proxy = true; continue; }
     if (option == "--insecure-local") { config.insecure_local = true; continue; }
     if (option == "--check") { config.check = true; continue; }
+    if (option == "--audio-attached") { config.audio_attached = true; continue; }
     if (++i == argc) throw std::runtime_error("Missing value for " + option);
     const std::string value = argv[i];
     if (option == "--bind") config.bind = value;
     else if (option == "--backend") config.backend = value;
     else if (option == "--output") config.output = value;
+    else if (option == "--audio-output") config.audio_output = choice(option, value, "auto", "off");
+    else if (option == "--mic") config.mic = choice(option, value, "on-demand", "off");
+    else if (option == "--audio-background") config.audio_policy.background_continue = choice(option, value, "continue", "pause");
+    else if (option == "--echo-cancellation") config.audio_policy.echo_cancellation = choice(option, value, "on", "off");
+    else if (option == "--noise-suppression") config.audio_policy.noise_suppression = choice(option, value, "on", "off");
+    else if (option == "--auto-gain-control") config.audio_policy.auto_gain_control = choice(option, value, "on", "off");
     else if (option == "--encoder") {
       if (!encoderName(value)) throw std::runtime_error("Encoder must be auto, x264, or an alphanumeric/underscore name");
       config.encoder = value;
