@@ -66,6 +66,8 @@ class CaptureEncoder {
   /** Forces the next encoded frame to be an IDR and republishes the cursor for a joining or recovering viewer. */
   void requestKeyframe();
   CaptureStats stats() const;
+  /** Returns the stream width and height after fitting the capture surface to the H.264 budget. */
+  std::pair<int, int> dimensions() const;
   std::string error() const;
   void stop();
 

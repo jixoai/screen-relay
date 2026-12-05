@@ -1,8 +1,48 @@
 # screen-relay
 
-## 0.1.4
+## 0.1.6
 
 <!-- release:start -->
+
+### Bug Fixes
+
+- Streams from **large displays** scale down to fit H.264 Level 5.2 at the configured frame rate (#97)
+- In browsers that allow keyboard lock, tap **Escape** while controlling the fullscreen viewer to send it to the remote desktop, or hold it to exit fullscreen (#103)
+
+### Improvements
+
+- **PNG screenshots** use stronger compression before reducing image dimensions to fit the 8 MiB limit (#97)
+- **Windows setup** verifies MSYS2 before running its tools and explains how to install a fresh copy if the checks fail (#80)
+- **Remote status** prints one line per field and shows `?` for unknown values without changing `--json` output (#122)
+
+### Documentation
+
+- The **HTTP and grant examples** show how to use a private session token file with `curl` (#121)
+- The **docs header and link previews** use the Vercel Labs design, and each docs page gets a new preview image URL when its title changes (#106, #107, #108)
+
+### Contributors
+
+- @ctate
+- @lahfir
+
+<!-- release:end -->
+
+## 0.1.5
+
+### Bug Fixes
+
+- Fixed **pasting into the remote desktop**, which failed when the viewer lost focus, read an empty host clipboard, or missed the paste shortcut on the desktop canvas (#101)
+- Fixed **clipboard notices** echoing the engine's own writes. A stream opened with `clipboard=1` now gets a notice only when a desktop application changes the clipboard, not after `POST /clipboard` (#101)
+
+### Improvements
+
+- The **desktop clipboard** handles more text formats on X11, Wayland, and Windows, so more applications can exchange text with the viewer (#101)
+
+### Contributors
+
+- @lahfir
+
+## 0.1.4
 
 ### New Features
 
@@ -22,8 +62,6 @@
 
 - @joshuasoup
 - @lahfir
-
-<!-- release:end -->
 
 ## 0.1.3
 

@@ -401,7 +401,6 @@ bool Server::trackMessage(ViewerSlot& slot, uint8_t byte) {
   lws_callback_on_writable(slot.viewer);
   return true;
 }
-
 void Server::updateSlotFlow(ViewerSlot& slot) {
   if (!slot.viewer || !slot.sub) return;
   if (!lws_partial_buffered(slot.viewer)) slot.sub->buffered_bytes = 0;
@@ -531,6 +530,10 @@ int Server::writeSlot(ViewerSlot& slot) {
     }
   }
   if (slot.sub->last_sent_sequence && slot.sub->clipboard_pending) {
+    if (lws_partial_buffered(wsi)) {
+      lws_callback_on_writable(wsi);
+      return 0;
+    }
     clipboardNotice(wire, LWS_PRE, slot.sub->generation);
     if (!writeBinary(wsi, wire)) return -1;
     slot.sub->clipboard_pending = false;
@@ -1103,6 +1106,9 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       return s->control == wsi ? s->writeControl(wsi) : -1;
     }
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
+      if (s->clipboard_changed.exchange(false)) {
+        s->hub.notifyClipboard();
+      }
       for (auto& slot : s->viewers) if (slot.viewer) {
         s->updateSlotFlow(slot);
         lws_callback_on_writable(slot.viewer);
@@ -1274,12 +1280,6 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         response->reply_status = reply->status;
         response->input_reply = true; response->input_headers = false;
         lws_callback_on_writable(reply->wsi);
-      }
-      if (s->clipboard_changed.exchange(false)) {
-        s->hub.notifyClipboard();
-        for (const auto& slot : s->viewers) if (slot.viewer && slot.sub && slot.sub->clipboard_notices) {
-          lws_callback_on_writable(slot.viewer);
-        }
       }
       for (auto& reply : s->clipboard.take()) {
         auto* response = static_cast<HttpResponse*>(lws_wsi_user(reply.client));

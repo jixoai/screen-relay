@@ -220,6 +220,15 @@ The build targets macOS 12.3, the first release with ScreenCaptureKit, and fails
 
 [tests/README.md](tests/README.md) describes every test layer, including the smoke test and the viewer end-to-end test.
 
+The Python launcher in `python/` uses [uv](https://docs.astral.sh/uv/), with Ruff and ty pinned in `python/uv.lock`. Run these from `python/`:
+
+```sh
+uv run --locked ruff check .           # lint
+uv run --locked ruff format --check .  # formatting; drop --check to fix it
+uv run --locked ty check               # types
+uv run --locked python -m unittest discover -s tests
+```
+
 ## Releasing
 
 To cut a release, follow the "Releasing" section of [AGENTS.md](AGENTS.md).

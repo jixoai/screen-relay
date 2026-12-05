@@ -4,6 +4,7 @@
 #include "cpu-budget.hpp"
 #include "encoder.hpp"
 #include "flow.hpp"
+#include "scaled-capture.hpp"
 #include "wait.hpp"
 
 #include <x264.h>
@@ -261,6 +262,7 @@ struct CaptureEncoder::Impl {
   uint64_t bitrate;
   uint64_t admit_until_us = 0;
   bool active = false, paused = false;
+  int stream_width = 0, stream_height = 0;
   CaptureStats counters;
 
   Impl(Publish cb, CaptureSettings s, CaptureSourceFactory factory, PublishCursor cursor_cb, EncoderFactories ef)
@@ -285,19 +287,29 @@ struct CaptureEncoder::Impl {
       require(wake_event.valid(), "creating capture wake handle failed");
       std::unique_ptr<CaptureSource> source = source_factory();
       require(bool(source), "creating capture source failed");
+      const WaitHandle damage_fd = source->fd();
+      require(validWaitHandle(damage_fd), "invalid capture source wait handle");
+      const PixelFormat format = source->pixelFormat();
+      require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
+      SurfacePlan plan;
+      source = fitCaptureSourceToBudget(std::move(source), settings.fps, &plan);
+      if (plan.scaled()) {
+        std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
+                     plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
+                     surfaceFitStateName(plan.state), unsigned(plan.h264_level_idc / 10),
+                     unsigned(plan.h264_level_idc % 10), settings.fps);
+      }
       const auto dimensions = source->dimensions();
       const int width = dimensions.first, height = dimensions.second;
       requireSurfaceSize(width, height);
-      const PixelFormat format = source->pixelFormat();
-      require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
-      const WaitHandle damage_fd = source->fd();
-      require(validWaitHandle(damage_fd), "invalid capture source wait handle");
 
       Pipeline p(format, width, height, settings, encoder_factories);
       p.open([this] { wake(); });
 
       {
         std::lock_guard<std::mutex> lock(mutex);
+        stream_width = width;
+        stream_height = height;
         counters.cursor_supported = source->cursorSupported();
         counters.encoder = p.controller.name();
         counters.hardware_encoder = p.controller.hardware();
@@ -756,7 +768,10 @@ CaptureStats CaptureEncoder::stats() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->counters;
 }
-
+std::pair<int, int> CaptureEncoder::dimensions() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return {impl_->stream_width, impl_->stream_height};
+}
 std::string CaptureEncoder::error() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->fatal_error;
