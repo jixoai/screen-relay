@@ -13,7 +13,7 @@ const directory = mkdtempSync(join(root, '.cli-test-'));
 after(() => rmSync(directory, { recursive: true, force: true }));
 const bundle = buildSync({
   stdin: {
-    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
+    contents: "export { commands } from './src/cli/commands.ts'; export { parseCommand } from './src/cli/parser.ts'; export { Session, resolveBackend, startPulse, pulseEnvironment, pulseScript } from './src/cli/host/supervisor.ts'; export { cmdRun, detachedSupervisorSpawn } from './src/cli/host/session_commands.ts'; export { writePrivateFile } from './src/cli/host/state.ts'; export { formatReady } from './src/cli/output.ts'; export { planSetup } from './src/cli/host/setup.ts';",
     resolveDir: root,
   },
   bundle: true,
@@ -25,7 +25,7 @@ const bundle = buildSync({
 });
 const bundlePath = join(directory, 'parser.mjs');
 writeFileSync(bundlePath, bundle.outputFiles[0].contents);
-const { commands, parseCommand, Session, resolveBackend, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
+const { commands, parseCommand, Session, resolveBackend, startPulse, pulseEnvironment, pulseScript, cmdRun, detachedSupervisorSpawn, writePrivateFile, formatReady, planSetup } = await import(pathToFileURL(bundlePath).href);
 
 test('every metadata example parses through the command parser', () => {
   for (const [name, command] of Object.entries(commands)) {
@@ -93,6 +93,16 @@ test('--encoder and repeated --ice-server take validated values from flags and t
 
 test('an empty SCREEN_RELAY_CONFIG is treated as unset', () => {
   assert.equal(parseCommand(['up'], { SCREEN_RELAY_CONFIG: '' }).config, undefined);
+});
+
+test('--audio-output, --mic, --audio-background and --no-echo-cancellation take validated values', () => {
+  const args = parseCommand(['up', '--audio-output', 'off', '--mic', 'off', '--audio-background', 'pause', '--no-echo-cancellation'], {});
+  assert.equal(args['audio-output'], 'off');
+  assert.equal(args.mic, 'off');
+  assert.equal(args['audio-background'], 'pause');
+  assert.equal(args['echo-cancellation'], false);
+  assert.throws(() => parseCommand(['up', '--audio-output', 'loud'], {}), /Invalid audio-output.*auto, off/);
+  assert.equal(parseCommand(['up'], { SCREEN_RELAY_AUDIO_MIC: 'off' }).mic, 'off');
 });
 
 test('macOS attaches with its backend and starts apps without display variables', { skip: process.platform !== 'darwin' }, async () => {
@@ -546,6 +556,208 @@ test('piped help and errors contain no ANSI escape codes', () => {
     assert.ifError(result.error);
     assert.doesNotMatch(result.stdout + result.stderr, /\u001b\[/);
   }
+});
+
+function writeFakePulseAudio(bin) {
+  writeFileSync(join(bin, 'pulseaudio'), `#!/usr/bin/env node
+import { createServer } from 'node:net';
+import { readFileSync } from 'node:fs';
+const file = process.argv[process.argv.indexOf('-F') + 1];
+const line = readFileSync(file, 'utf8').split('\\n').find((entry) => entry.includes('module-native-protocol-unix'));
+const socket = /socket=(\\S+)/.exec(line)[1];
+createServer(() => {}).listen(socket);
+`, { mode: 0o755 });
+}
+
+test('startPulse waits for the native socket and fails when pulseaudio exits', { skip: process.platform !== 'linux' }, async () => {
+  const environment = pulseEnvironment('/tmp/relay-audio');
+  assert.equal(environment.PULSE_SERVER, 'unix:/tmp/relay-audio/native');
+  assert.equal(environment.PULSE_SINK, 'relay_speaker');
+  assert.equal(environment.PULSE_SOURCE, 'relay_mic');
+  assert.equal(environment.PULSE_COOKIE, '/tmp/relay-audio/cookie');
+  assert.equal(environment.ALSA_CONFIG_PATH, existsSync('/usr/share/alsa/alsa.conf')
+    ? '/usr/share/alsa/alsa.conf:/tmp/relay-audio/asound.conf'
+    : '/tmp/relay-audio/asound.conf');
+
+  const bin = mkdtempSync(join(directory, 'pulse-bin-'));
+  const pulseaudio = join(bin, 'pulseaudio');
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}:${previousPath}`;
+  const start = (command, options) => spawn(command[0], command.slice(1), options);
+  const first = join(directory, 'pulse-first');
+  mkdirSync(first, { mode: 0o700 });
+  try {
+    writeFakePulseAudio(bin);
+    const child = await startPulse(start, first);
+    assert.equal(child.exitCode, null);
+    assert.equal(statSync(join(first, 'native')).isSocket(), true);
+    assert.equal(readFileSync(join(first, 'pulse.pa'), 'utf8'), pulseScript(first));
+    child.kill('SIGTERM');
+    await new Promise((resolve) => child.once('exit', resolve));
+
+    writeFileSync(pulseaudio, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    mkdirSync(join(directory, 'pulse-second'), { mode: 0o700 });
+    await assert.rejects(startPulse(start, join(directory, 'pulse-second')), (error) => error.reason === 'component_failed' && error.data.component === 'audio');
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+function writeFakeX11Engine() {
+  writeFileSync(join(directory, 'relay-engine'), `#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: x11');
+} else {
+  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2) }));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
+`, { mode: 0o755 });
+}
+
+function writeFakeXvfb(bin) {
+  writeFileSync(join(bin, 'Xvfb'), `#!/usr/bin/env node
+import { existsSync, writeFileSync } from 'node:fs';
+const server = process.env.PULSE_SERVER ?? '';
+writeFileSync(process.env.SCREEN_RELAY_SESSION + '/xvfb-socket.json', JSON.stringify({ server, exists: server.startsWith('unix:') && existsSync(server.slice(5)) }));
+writeFileSync(process.env.SCREEN_RELAY_SESSION + '/xvfb-env.json', JSON.stringify(process.env));
+writeFileSync(3, '77\\n');
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+  writeFileSync(join(bin, 'xauth'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+}
+
+async function freePort() {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+test('a managed silent session keeps host audio out of the desktop and saves an isolated environment', { skip: process.platform !== 'linux' }, async () => {
+  const keys = ['PULSE_SERVER', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH'];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'silent-bin-'));
+  const sessionDir = mkdtempSync(join(directory, 'silent-audio-'));
+  const created = [];
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakeXvfb(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    Object.assign(process.env, { PULSE_SERVER: 'unix:/host/pulse/native', PULSE_COOKIE: '/host/cookie', ALSA_CONFIG_PATH: '/host/asound.conf' });
+    session = new Session({ command: 'up', json: true, name: 'silent', port: await freePort(), backend: 'x11', desktop: 'none',
+      'audio-output': 'off', mic: 'off', resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const environment = JSON.parse(readFileSync(join(sessionDir, 'xvfb-env.json'), 'utf8'));
+    const match = /^unix:\/tmp\/sr-pa-([A-Za-z0-9]{6})\/native$/.exec(environment.PULSE_SERVER);
+    assert.ok(match, environment.PULSE_SERVER);
+    const audioDir = `/tmp/sr-pa-${match[1]}`;
+    created.push(audioDir);
+    assert.notEqual(environment.PULSE_SERVER, 'unix:/host/pulse/native');
+    assert.equal(environment.PULSE_COOKIE, `${audioDir}/cookie`);
+    assert.ok(environment.ALSA_CONFIG_PATH.endsWith(`${audioDir}/asound.conf`), environment.ALSA_CONFIG_PATH);
+    assert.match(readFileSync(join(audioDir, 'asound.conf'), 'utf8'), /type null/);
+    assert.equal(JSON.parse(readFileSync(join(sessionDir, 'xvfb-socket.json'), 'utf8')).exists, false);
+    assert.equal(session.children.has('audio'), false);
+    const saved = JSON.parse(readFileSync(join(sessionDir, 'session.json'), 'utf8'));
+    for (const key of ['PULSE_SERVER', 'PULSE_SINK', 'PULSE_SOURCE', 'PULSE_COOKIE', 'ALSA_CONFIG_PATH']) assert.ok(saved.environment[key], key);
+    assert.equal(saved.environment.PULSE_SERVER, environment.PULSE_SERVER);
+    assert.equal(saved.audioDir, audioDir);
+    assert.deepEqual(Object.keys(saved.audioIdentity).sort(), ['dev', 'ino', 'uid']);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(audioDir), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(join(directory, 'relay-engine'), { force: true });
+    rmSync(bin, { recursive: true, force: true });
+    for (const audioDir of created) rmSync(audioDir, { recursive: true, force: true });
+  }
+});
+
+test('a managed audio session starts the private daemon before the display and loads the pulse config', { skip: process.platform !== 'linux' }, async () => {
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'managed-bin-'));
+  const sessionDir = mkdtempSync(join(directory, 'managed-audio-'));
+  const created = [];
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakeXvfb(bin);
+    writeFakePulseAudio(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    session = new Session({ command: 'up', json: true, name: 'managed', port: await freePort(), backend: 'x11', desktop: 'none',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const environment = JSON.parse(readFileSync(join(sessionDir, 'xvfb-env.json'), 'utf8'));
+    const match = /^unix:\/tmp\/sr-pa-([A-Za-z0-9]{6})\/native$/.exec(environment.PULSE_SERVER);
+    assert.ok(match, environment.PULSE_SERVER);
+    const audioDir = `/tmp/sr-pa-${match[1]}`;
+    created.push(audioDir);
+    assert.equal(session.children.has('audio'), true);
+    assert.equal(session.children.get('audio').exitCode, null);
+    assert.match(readFileSync(join(audioDir, 'asound.conf'), 'utf8'), /type pulse/);
+    assert.equal(JSON.parse(readFileSync(join(sessionDir, 'xvfb-socket.json'), 'utf8')).exists, true);
+    await session.cleanup();
+    session = undefined;
+    assert.equal(existsSync(audioDir), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    rmSync(join(directory, 'relay-engine'), { force: true });
+    rmSync(bin, { recursive: true, force: true });
+    for (const audioDir of created) rmSync(audioDir, { recursive: true, force: true });
+  }
+});
+
+test('an attached session forwards audio flags but never starts the private daemon', { skip: process.platform !== 'linux' }, async () => {
+  const engine = join(directory, 'relay-engine');
+  const sessionDir = mkdtempSync(join(directory, 'audio-session-'));
+  const previousPath = process.env.PATH;
+  const bin = mkdtempSync(join(directory, 'attached-bin-'));
+  let session;
+  try {
+    writeFakeX11Engine();
+    writeFakePulseAudio(bin);
+    process.env.PATH = `${bin}:${previousPath}`;
+    session = new Session({ command: 'up', json: true, name: 'audio', port: await freePort(), backend: 'x11', display: ':77', desktop: 'none',
+      'audio-output': 'auto', mic: 'off', 'echo-cancellation': false, 'noise-suppression': 'on',
+      resolution: '1280x720', fps: 60, bitrateMin: 1000000, bitrateStart: 8000000, bitrateMax: 40000000, timeout: 5 }, sessionDir);
+    await session.start();
+    const { args } = JSON.parse(readFileSync(join(sessionDir, 'engine-invocation.json'), 'utf8'));
+    assert.ok(args.includes('--audio-attached'));
+    for (const [flag, value] of [['--audio-output', 'auto'], ['--mic', 'off'], ['--echo-cancellation', 'off'], ['--noise-suppression', 'on']]) {
+      assert.equal(args[args.indexOf(flag) + 1], value, flag);
+    }
+    assert.equal(session.children.has('audio'), false);
+  } finally {
+    if (session) await session.cleanup();
+    process.env.PATH = previousPath;
+    rmSync(engine, { force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('checkChildren ignores an exited audio child but not the engine', { skip: process.platform !== 'linux' }, async () => {
+  const session = new Session({ command: 'up', json: true, name: 'children', port: 1, resolution: '1280x720', fps: 60, bitrateMin: 1, bitrateStart: 1, bitrateMax: 1 }, mkdtempSync(join(directory, 'children-')));
+  const finished = spawn('true', [], { stdio: 'ignore' });
+  await new Promise((resolve) => finished.once('exit', resolve));
+  session.children.set('audio', finished);
+  assert.doesNotThrow(() => session.checkChildren());
+  session.children.set('engine', finished);
+  assert.throws(() => session.checkChildren(), { reason: 'component_failed' });
 });
 
 test('--stdin reads a pipe that is still being written', async () => {

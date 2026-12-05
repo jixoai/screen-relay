@@ -32,7 +32,7 @@ RUN : "${SOURCE_REVISION:?pass --build-arg SOURCE_REVISION=\$(git rev-parse HEAD
 # build the engine. xdotool sends input to the display while a viewer holds
 # screen-relay's single input connection.
 ARG DEBIAN_FRONTEND=noninteractive
-RUN packages=$(awk -F '\t' '$1 == "core" || $1 == "x11" || $1 == "xfce" { print $3 }' \
+RUN packages=$(awk -F '\t' '$1 == "core" || $1 == "x11" || $1 == "xfce" || $1 == "audio" { print $3 }' \
       "$(npm root -g)/screen-relay/packages.tsv" | tr ' ' '\n' | grep -vx -- '-') && \
     apt-get update -o Acquire::Retries=10 && \
     apt-get install -y --no-install-recommends -o Acquire::Retries=10 $packages xdotool && \

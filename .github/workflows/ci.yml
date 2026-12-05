@@ -44,6 +44,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
             libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
       - name: Install Wayland build dependencies
         if: matrix.runner == 'ubuntu-24.04'
         run: sudo apt-get install -y --no-install-recommends libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev

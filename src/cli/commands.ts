@@ -86,6 +86,12 @@ export const commands: Record<string, Command> = {
         }
         return true;
       } },
+      { name: 'audio-output', type: 'string', valueHint: '<MODE>', summary: 'Stream desktop audio (auto) or turn it off', acceptedValues: ['auto', 'off'], environment: 'SCREEN_RELAY_AUDIO_OUTPUT', default: 'auto', deferredDefault: true },
+      { name: 'mic', type: 'string', valueHint: '<MODE>', summary: 'Feed the session microphone when a desktop app records (on-demand), or turn it off', acceptedValues: ['on-demand', 'off'], environment: 'SCREEN_RELAY_AUDIO_MIC', default: 'on-demand', deferredDefault: true },
+      { name: 'audio-background', type: 'string', valueHint: '<POLICY>', summary: 'Keep audio playing in a hidden viewer tab (continue) or pause the viewer', acceptedValues: ['continue', 'pause'], environment: 'SCREEN_RELAY_AUDIO_BACKGROUND', default: 'continue', deferredDefault: true },
+      { name: 'echo-cancellation', type: 'boolean', summary: 'Ask viewer browsers for echo cancellation; --no-echo-cancellation turns it off' },
+      { name: 'noise-suppression', type: 'boolean', summary: 'Ask viewer browsers for noise suppression; --no-noise-suppression turns it off' },
+      { name: 'auto-gain-control', type: 'boolean', summary: 'Ask viewer browsers for auto gain control; --no-auto-gain-control turns it off' },
       { name: 'tls-cert', type: 'string', valueHint: '<FILE>', summary: 'Serve TLS with this certificate', environment: 'SCREEN_RELAY_TLS_CERT' },
       { name: 'tls-key', type: 'string', valueHint: '<FILE>', summary: 'Read the TLS private key', environment: 'SCREEN_RELAY_TLS_KEY' },
       { name: 'bind', type: 'string', valueHint: '<ADDRESS>', summary: 'Listen on this address', environment: 'SCREEN_RELAY_BIND', default: '127.0.0.1', deferredDefault: true },
@@ -99,7 +105,7 @@ export const commands: Record<string, Command> = {
       { description: 'Attach to the current display on macOS', command: 'screen-relay up -d --backend macos' },
       { description: 'Encode with x264 instead of choosing automatically', command: 'screen-relay up -d --encoder x264' },
     ],
-    notes: ['Without --detach, Ctrl+C stops the session.', 'On Linux, --display uses the existing display size and defaults to no desktop. On macOS and Windows, screen-relay always attaches to the existing display.', 'Flags override config values. SCREEN_RELAY_CONFIG selects the config file.', 'Config-only settings and their variables: display.resolution (SCREEN_RELAY_RESOLUTION), stream.fps (SCREEN_RELAY_FPS), stream.bitrate.* (SCREEN_RELAY_BITRATE_MIN, SCREEN_RELAY_BITRATE_START, SCREEN_RELAY_BITRATE_MAX), keyboard.layout (SCREEN_RELAY_KEYBOARD_LAYOUT).', 'On a machine that is not set up yet, up installs the system packages and builds the engine first. At a terminal it asks before installing; anywhere else it needs --yes.'],
+    notes: ['Without --detach, Ctrl+C stops the session.', 'On Linux, --display uses the existing display size and defaults to no desktop. On macOS and Windows, screen-relay always attaches to the existing display.', 'Flags override config values. SCREEN_RELAY_CONFIG selects the config file.', 'Config-only settings and their variables: display.resolution (SCREEN_RELAY_RESOLUTION), stream.fps (SCREEN_RELAY_FPS), stream.bitrate.* (SCREEN_RELAY_BITRATE_MIN, SCREEN_RELAY_BITRATE_START, SCREEN_RELAY_BITRATE_MAX), keyboard.layout (SCREEN_RELAY_KEYBOARD_LAYOUT).', 'The --no- forms turn off a microphone processing default. SCREEN_RELAY_AUDIO_ECHO_CANCELLATION, SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION and SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL take true or false.', 'On a machine that is not set up yet, up installs the system packages and builds the engine first. At a terminal it asks before installing; anywhere else it needs --yes.'],
     resultSchema: { session: 'object', outcome: 'started' },
     validate: (args) => {
       if (args.display === '') return new Failure('invalid_input', '--display is empty', 'Set WAYLAND_DISPLAY or DISPLAY, or drop --display to start a new desktop.');

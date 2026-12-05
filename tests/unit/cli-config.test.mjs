@@ -304,3 +304,49 @@ test('the encoder and the ICE servers come from the environment, and flags win',
     }
   }
 });
+
+test('loads the audio block with its defaults and validates each value', () => {
+  assert.deepEqual(config.loadConfig()[0].audio, { output: 'auto', mic: 'on-demand', background: 'continue', echo_cancellation: true, noise_suppression: true, auto_gain_control: true });
+  const [settings, , present] = config.loadConfig(write('audio:\n  output: off\n  mic: off\n  background: pause\n  echo_cancellation: false\n  noise_suppression: false\n  auto_gain_control: false\n'));
+  assert.deepEqual(settings.audio, { output: 'off', mic: 'off', background: 'pause', echo_cancellation: false, noise_suppression: false, auto_gain_control: false });
+  assert.ok(present.has('audio.output'));
+  assert.ok(present.has('audio.echo_cancellation'));
+});
+
+test('rejects an invalid audio mode and a non-boolean processing default', () => {
+  assert.throws(() => config.loadConfig(write('audio:\n  output: on\n')), (error) => error.reason === 'invalid_config' && /audio\.output.*auto or off/.test(error.message));
+  assert.throws(() => config.loadConfig(write('audio:\n  echo_cancellation: "yes"\n')), (error) => error.reason === 'invalid_config' && /audio\.echo_cancellation.*true or false/.test(error.message));
+});
+
+test('audio flags override the environment, which overrides the YAML block', () => {
+  const [settings, , present] = config.loadConfig(write('audio:\n  output: off\n  echo_cancellation: true\n'));
+  const previous = { output: process.env.SCREEN_RELAY_AUDIO_OUTPUT, echo: process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION };
+  try {
+    delete process.env.SCREEN_RELAY_AUDIO_OUTPUT;
+    delete process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION;
+    const fromYaml = {};
+    config.applyTo(fromYaml, settings, present);
+    assert.equal(fromYaml['audio-output'], 'off');
+    assert.equal(fromYaml['echo-cancellation'], true);
+
+    process.env.SCREEN_RELAY_AUDIO_OUTPUT = 'auto';
+    process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION = 'false';
+    const fromEnvironment = {};
+    config.applyTo(fromEnvironment, settings, present);
+    assert.equal(fromEnvironment['audio-output'], 'auto');
+    assert.equal(fromEnvironment['echo-cancellation'], false);
+
+    const fromFlags = { 'audio-output': 'off', 'echo-cancellation': true };
+    config.applyTo(fromFlags, settings, present);
+    assert.equal(fromFlags['audio-output'], 'off');
+    assert.equal(fromFlags['echo-cancellation'], true);
+
+    process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION = 'maybe';
+    assert.throws(() => config.applyTo({}, settings, present), /SCREEN_RELAY_AUDIO_ECHO_CANCELLATION.*true or false/);
+  } finally {
+    if (previous.output === undefined) delete process.env.SCREEN_RELAY_AUDIO_OUTPUT;
+    else process.env.SCREEN_RELAY_AUDIO_OUTPUT = previous.output;
+    if (previous.echo === undefined) delete process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION;
+    else process.env.SCREEN_RELAY_AUDIO_ECHO_CANCELLATION = previous.echo;
+  }
+});

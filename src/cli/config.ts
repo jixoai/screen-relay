@@ -13,21 +13,24 @@ export type ConfigSettings = {
   stream: { fps: number; bitrate: { min: number; start: number; max: number }; encoder: string };
   server: { port: number; bind: string; public: string | null; allow_origin: string | null; tls_cert: string | null; tls_key: string | null; ice_servers: string[] | null };
   keyboard: { layout: string };
+  audio: { output: 'auto' | 'off'; mic: 'on-demand' | 'off'; background: 'continue' | 'pause'; echo_cancellation: boolean; noise_suppression: boolean; auto_gain_control: boolean };
   desktop: string;
   backend?: string;
 };
 
 type Mapping = Record<string, unknown>;
-type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard';
+type ConfigSection = 'display' | 'stream' | 'server' | 'keyboard' | 'audio';
 
 const SECTIONS: Record<ConfigSection, readonly string[]> = {
   display: ['resolution', 'compositor'],
   stream: ['fps', 'bitrate', 'encoder'],
   server: ['port', 'bind', 'public', 'allow_origin', 'tls_cert', 'tls_key', 'ice_servers'],
   keyboard: ['layout'],
+  audio: ['output', 'mic', 'background', 'echo_cancellation', 'noise_suppression', 'auto_gain_control'],
 };
-const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'desktop', 'backend'];
+const ROOT_KEYS = ['display', 'stream', 'server', 'keyboard', 'audio', 'desktop', 'backend'];
 const BITRATE_KEYS = ['min', 'start', 'max'];
+const AUDIO_BOOLEAN_PATHS = new Set(['audio.echo_cancellation', 'audio.noise_suppression', 'audio.auto_gain_control']);
 const RESOLUTION = /^([0-9]+)x([0-9]+)$/;
 const BITRATE = /^([0-9]+)([kM]?)$/;
 
@@ -263,6 +266,19 @@ function compositorValue(value: unknown, path: string): (typeof COMPOSITORS)[num
   return compositor;
 }
 
+function choiceValue<Allowed extends readonly string[]>(allowed: Allowed): (value: unknown, path: string) => Allowed[number] {
+  return (value, path) => {
+    const match = allowed.find((candidate) => candidate === value);
+    if (!match) wrong(path, value, allowed.join(' or '));
+    return match;
+  };
+}
+
+function booleanValue(value: unknown, path: string): boolean {
+  if (typeof value !== 'boolean') wrong(path, value, 'true or false');
+  return value;
+}
+
 function resolution(value: unknown, path: string): string {
   if (typeof value !== 'string') wrong(path, value, 'WIDTHxHEIGHT such as 1280x720');
   const match = RESOLUTION.exec(value.trim());
@@ -357,6 +373,12 @@ const validators = {
     }
     return layout;
   },
+  'audio.output': choiceValue(['auto', 'off'] as const),
+  'audio.mic': choiceValue(['on-demand', 'off'] as const),
+  'audio.background': choiceValue(['continue', 'pause'] as const),
+  'audio.echo_cancellation': booleanValue,
+  'audio.noise_suppression': booleanValue,
+  'audio.auto_gain_control': booleanValue,
   backend: backendValue,
 } satisfies Record<string, Validator>;
 const validatorFor: Record<string, Validator> = validators;
@@ -373,6 +395,12 @@ const assign: Record<string, (settings: ConfigSettings, value: unknown, path: st
   'server.tls_key': (settings, value, path) => { settings.server.tls_key = validators['server.tls_key'](value, path); },
   'server.ice_servers': (settings, value, path) => { settings.server.ice_servers = iceServersList(value, path, false); },
   'keyboard.layout': (settings, value, path) => { settings.keyboard.layout = validators['keyboard.layout'](value, path); },
+  'audio.output': (settings, value, path) => { settings.audio.output = validators['audio.output'](value, path); },
+  'audio.mic': (settings, value, path) => { settings.audio.mic = validators['audio.mic'](value, path); },
+  'audio.background': (settings, value, path) => { settings.audio.background = validators['audio.background'](value, path); },
+  'audio.echo_cancellation': (settings, value, path) => { settings.audio.echo_cancellation = validators['audio.echo_cancellation'](value, path); },
+  'audio.noise_suppression': (settings, value, path) => { settings.audio.noise_suppression = validators['audio.noise_suppression'](value, path); },
+  'audio.auto_gain_control': (settings, value, path) => { settings.audio.auto_gain_control = validators['audio.auto_gain_control'](value, path); },
 };
 
 export function loadConfig(path?: string): [ConfigSettings, string | null, Set<string>] {
@@ -383,6 +411,7 @@ export function loadConfig(path?: string): [ConfigSettings, string | null, Set<s
     stream: { fps: 60, bitrate: { min: 1000000, start: 8000000, max: 40000000 }, encoder: 'auto' },
     server: { port: 8080, bind: '127.0.0.1', public: null, allow_origin: null, tls_cert: null, tls_key: null, ice_servers: null },
     keyboard: { layout: 'us' },
+    audio: { output: 'auto', mic: 'on-demand', background: 'continue', echo_cancellation: true, noise_suppression: true, auto_gain_control: true },
     desktop: 'xfce',
   };
   const present = new Set<string>();
@@ -445,6 +474,12 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
     ['bitrateStart', 'SCREEN_RELAY_BITRATE_START', 'stream.bitrate.start', settings.stream.bitrate.start],
     ['bitrateMax', 'SCREEN_RELAY_BITRATE_MAX', 'stream.bitrate.max', settings.stream.bitrate.max],
     ['keyboardLayout', 'SCREEN_RELAY_KEYBOARD_LAYOUT', 'keyboard.layout', settings.keyboard.layout],
+    ['audio-output', 'SCREEN_RELAY_AUDIO_OUTPUT', 'audio.output', settings.audio.output],
+    ['mic', 'SCREEN_RELAY_AUDIO_MIC', 'audio.mic', settings.audio.mic],
+    ['audio-background', 'SCREEN_RELAY_AUDIO_BACKGROUND', 'audio.background', settings.audio.background],
+    ['echo-cancellation', 'SCREEN_RELAY_AUDIO_ECHO_CANCELLATION', 'audio.echo_cancellation', settings.audio.echo_cancellation],
+    ['noise-suppression', 'SCREEN_RELAY_AUDIO_NOISE_SUPPRESSION', 'audio.noise_suppression', settings.audio.noise_suppression],
+    ['auto-gain-control', 'SCREEN_RELAY_AUDIO_AUTO_GAIN_CONTROL', 'audio.auto_gain_control', settings.audio.auto_gain_control],
   ];
   const resolved: Mapping = {};
   const errors: Failure[] = [];
@@ -464,6 +499,7 @@ export function applyTo(args: Record<string, unknown>, settings: ConfigSettings,
         if (typeof input === 'number' && Number.isSafeInteger(input)) input = BigInt(input);
         else if (typeof input === 'string' && /^[0-9]+$/.test(input)) input = BigInt(input);
       } else if (path.startsWith('stream.bitrate.') && typeof input === 'number' && Number.isSafeInteger(input)) input = BigInt(input);
+      else if (AUDIO_BOOLEAN_PATHS.has(path) && typeof input === 'string') input = input === 'true' ? true : input === 'false' ? false : input;
       const validate = path.startsWith('stream.bitrate.') ? bitrate : path === 'desktop' ? textValue : validatorFor[path];
       resolved[key] = validate(input, label);
     });

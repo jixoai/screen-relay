@@ -1,3 +1,8 @@
+#include "backends/linux/audio.hpp"
+#include "backends/macos/audio-sink.hpp"
+#ifdef RELAY_AUDIO
+#include "backends/windows/mix-converter.hpp"
+#endif
 #include "core/capture.hpp"
 #include "core/wait.hpp"
 #ifdef __APPLE__
@@ -10,6 +15,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -395,6 +401,245 @@ static void bufferedDamageDrainedWithoutWake() {
   require(state->captures >= 2, "buffered damage did not trigger a second capture");
   encoder.stop();
 }
+static void watcherCatchesStreamAddedDuringSnapshot() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 7;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, 9});
+  watch.listed({2, 9});
+  watch.event(StreamEvent::added, 5);
+  const auto fetch = watch.listDone();
+  require(fetch.size() == 1 && fetch[0] == 5, "stream added mid-snapshot was not queued for fetch");
+  require(watch.state() == WatchState::watching, "listDone did not start watching");
+  require(!watch.demanded(), "a stream demanded before its mid-snapshot fetch");
+  watch.fetched({5, mic});
+  require(watch.demanded(), "stream added mid-snapshot did not demand after its fetch");
+}
+
+static void watcherIgnoresRemovedSnapshotEntry() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 4;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.event(StreamEvent::removed, 6);
+  watch.listed({6, mic});
+  require(watch.listDone().empty(), "removed stream was queued for fetch");
+  require(!watch.demanded(), "removed stream was restored by the snapshot list");
+}
+
+static void watcherDropsLateReplyForRemovedStream() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 3;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, 9});
+  require(watch.listDone().empty(), "snapshot with no mid-snapshot change queued a fetch");
+  require(!watch.demanded(), "a stream on another source demanded the microphone");
+  const auto pending = watch.event(StreamEvent::added, 2);
+  require(pending.size() == 1 && pending[0] == 2, "added stream was not queued for fetch");
+  watch.event(StreamEvent::removed, 2);
+  watch.fetched({2, mic});
+  require(!watch.demanded(), "the late reply revived a removed stream");
+  const auto later = watch.event(StreamEvent::added, 3);
+  require(later.size() == 1 && later[0] == 3, "a later stream was not queued for fetch");
+  watch.fetched({3, mic});
+  require(watch.demanded(), "a later stream did not demand after a removed stream reply");
+}
+
+static void watcherClearsMissingStreams() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 5;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, mic});
+  watch.listDone();
+  require(watch.demanded(), "listed stream did not demand the microphone");
+  watch.missing(1);
+  require(!watch.demanded(), "missing snapshot entry still demanded the microphone");
+  const auto pending = watch.event(StreamEvent::added, 2);
+  require(pending.size() == 1 && pending[0] == 2, "added stream was not queued for fetch");
+  watch.missing(2);
+  require(!watch.demanded(), "missing event stream still demanded the microphone");
+}
+
+static void watcherExcludesCorkedInternalAndMeterStreams() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 11;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  watch.subscribed();
+  watch.listed({1, mic, true});
+  watch.listed({2, mic, false, true});
+  watch.listed({3, mic, false, false, true});
+  watch.listed({4, 12});
+  watch.listDone();
+  require(!watch.demanded(), "corked, meter, internal, or foreign stream demanded the microphone");
+  auto changed = watch.event(StreamEvent::changed, 1);
+  require(changed.size() == 1 && changed[0] == 1, "uncork change was not queued for fetch");
+  watch.fetched({1, mic});
+  require(watch.demanded(), "uncorked stream did not demand the microphone");
+  changed = watch.event(StreamEvent::changed, 1);
+  require(changed.size() == 1 && changed[0] == 1, "recork change was not queued for fetch");
+  watch.fetched({1, mic, true});
+  require(!watch.demanded(), "recorked stream still demanded the microphone");
+}
+
+static void watcherRebuildsOnReconnect() {
+  using namespace relay::linux_audio;
+  constexpr uint32_t mic = 2;
+  MicDemandReconciler watch;
+  watch.connected(mic);
+  require(watch.state() == WatchState::subscribing, "connected did not subscribe");
+  watch.subscribed();
+  watch.listed({1, mic});
+  require(!watch.demanded(), "listed stream demanded before the snapshot finished");
+  watch.listDone();
+  require(watch.demanded(), "finished snapshot did not demand for the listed stream");
+  watch.disconnected();
+  require(watch.state() == WatchState::disconnected && !watch.demanded(), "disconnect kept state or demand");
+  watch.connected(mic);
+  require(watch.state() == WatchState::subscribing && !watch.demanded(), "reconnect kept demand");
+  watch.subscribed();
+  watch.listed({5, 9});
+  watch.listDone();
+  require(!watch.demanded(), "reconnect kept a stream from the previous snapshot");
+  const auto pending = watch.event(StreamEvent::added, 6);
+  require(pending.size() == 1 && pending[0] == 6, "stream added in the new cycle was not queued for fetch");
+  watch.fetched({6, mic});
+  require(watch.demanded(), "new cycle did not demand for a fetched stream");
+}
+
+#ifdef RELAY_AUDIO
+static constexpr double tone_pi = 3.14159265358979323846;
+static constexpr double goertzel_1khz = 1.9828897227476208;
+static constexpr double goertzel_3khz = 1.8477590650225735;
+static double tonePower(const std::vector<int16_t>& pcm, size_t channel, double coefficient) {
+  double previous = 0, before = 0;
+  for (size_t frame = 0; frame < pcm.size() / 2; ++frame) {
+    const double sample = double(pcm[frame * 2 + channel]) / 32768.0;
+    const double current = sample + coefficient * previous - before;
+    before = previous;
+    previous = current;
+  }
+  return previous * previous + before * before - coefficient * previous * before;
+}
+static void mixConverterConvertsFormats() {
+  const size_t six_channel_frames = 4410;
+  std::vector<float> six_channel(six_channel_frames * 6);
+  for (size_t frame = 0; frame < six_channel_frames; ++frame) {
+    const float value = float(0.25 * std::sin(2 * tone_pi * 1000 * double(frame) / 44100));
+    for (size_t channel = 0; channel < 6; ++channel) six_channel[frame * 6 + channel] = value;
+  }
+  relay::MixConverter multichannel({44100, 6, 0x3F, relay::MixSample::f32});
+  std::vector<int16_t> from_float;
+  for (size_t offset = 0; offset < six_channel_frames; offset += 1024) {
+    const size_t frames = std::min<size_t>(1024, six_channel_frames - offset);
+    const auto& pcm = multichannel.convert(reinterpret_cast<const uint8_t*>(six_channel.data() + offset * 6), frames);
+    from_float.insert(from_float.end(), pcm.begin(), pcm.end());
+  }
+  const auto& float_tail = multichannel.convert(nullptr, 0);
+  from_float.insert(from_float.end(), float_tail.begin(), float_tail.end());
+  const size_t float_frames = from_float.size() / 2;
+  require(float_frames >= 4736 && float_frames <= 4864, "44100 Hz six-channel float mix did not resample to 0.1 s at 48 kHz");
+  require(tonePower(from_float, 0, goertzel_1khz) > 10 * tonePower(from_float, 0, goertzel_3khz),
+          "44100 Hz six-channel float mix lost its 1 kHz tone");
+  require(tonePower(from_float, 1, goertzel_1khz) > 10 * tonePower(from_float, 1, goertzel_3khz),
+          "44100 Hz six-channel float mix is not stereo");
+
+  const size_t stereo_frames = 4800;
+  std::vector<int16_t> stereo(stereo_frames * 2);
+  for (size_t frame = 0; frame < stereo_frames; ++frame) {
+    const int16_t value = int16_t(8192 * std::sin(2 * tone_pi * 1000 * double(frame) / 48000));
+    stereo[frame * 2] = value;
+    stereo[frame * 2 + 1] = value;
+  }
+  relay::MixConverter plain({48000, 2, 0, relay::MixSample::s16});
+  std::vector<int16_t> from_s16;
+  for (size_t offset = 0; offset < stereo_frames; offset += 1024) {
+    const size_t frames = std::min<size_t>(1024, stereo_frames - offset);
+    const auto& pcm = plain.convert(reinterpret_cast<const uint8_t*>(stereo.data() + offset * 2), frames);
+    from_s16.insert(from_s16.end(), pcm.begin(), pcm.end());
+  }
+  const auto& s16_tail = plain.convert(nullptr, 0);
+  from_s16.insert(from_s16.end(), s16_tail.begin(), s16_tail.end());
+  const size_t s16_out = from_s16.size() / 2;
+  require(s16_out >= 4736 && s16_out <= 4864, "48000 Hz stereo s16 mix did not keep 0.1 s at 48 kHz");
+  require(tonePower(from_s16, 0, goertzel_1khz) > 10 * tonePower(from_s16, 0, goertzel_3khz),
+          "48000 Hz stereo s16 mix lost its 1 kHz tone");
+}
+static void mixConverterRejectsInvalidFormat() {
+  bool threw = false;
+  try {
+    relay::MixConverter invalid({48000, 0, 0, relay::MixSample::s16});
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "a mix format without channels was accepted");
+}
+#endif
+
+static void audioSinkWaitsForCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> entered{false}, released{false}, detached{false}, delivered{false};
+  sink.attach([&](const int16_t*, size_t, uint64_t) {
+    entered = true;
+    while (!released.load()) std::this_thread::sleep_for(1ms);
+  }, {});
+  std::thread callback([&] { delivered = sink.deliver(nullptr, 0, 0); });
+  while (!entered.load()) std::this_thread::sleep_for(1ms);
+  std::thread stopper([&] { sink.detach(); detached = true; });
+  std::this_thread::sleep_for(100ms);
+  require(!detached.load(), "detach returned while an audio callback was still running");
+  released = true;
+  callback.join();
+  stopper.join();
+  require(delivered.load(), "an attached sink did not deliver audio");
+  require(detached.load(), "detach did not return after the audio callback finished");
+  require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
+}
+
+static void audioSinkDetachesFromOwnCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> returned{false};
+  sink.attach([&](const int16_t*, size_t, uint64_t) { sink.detach(); returned = true; }, {});
+  std::thread watchdog([&] {
+    for (int waited = 0; waited < 500 && !returned.load(); ++waited) std::this_thread::sleep_for(10ms);
+    if (!returned.load()) {
+      std::fputs("audio sink: detach inside its own callback deadlocked\n", stderr);
+      std::_Exit(1);
+    }
+  });
+  const bool delivered = sink.deliver(nullptr, 0, 0);
+  watchdog.join();
+  require(delivered, "an attached sink did not deliver audio");
+  require(returned.load(), "detach inside the audio callback never returned");
+  require(!sink.deliver(nullptr, 0, 0), "a detached sink still delivered audio");
+}
+
+static void audioSinkWaitsForErrorCallback() {
+  relay::macos::AudioSink sink;
+  std::atomic<bool> entered{false}, released{false}, detached{false}, failed{false};
+  sink.attach({}, [&](const std::string&) {
+    entered = true;
+    while (!released.load()) std::this_thread::sleep_for(1ms);
+  });
+  std::thread callback([&] { failed = sink.fail("desktop audio stopped"); });
+  while (!entered.load()) std::this_thread::sleep_for(1ms);
+  std::thread stopper([&] { sink.detach(); detached = true; });
+  std::this_thread::sleep_for(100ms);
+  require(!detached.load(), "detach returned while an audio error callback was still running");
+  released = true;
+  callback.join();
+  stopper.join();
+  require(failed.load(), "an attached sink did not report an audio error");
+  require(detached.load(), "detach did not return after the audio error callback finished");
+  require(!sink.fail("desktop audio stopped"), "a detached sink still reported audio errors");
+}
 int main() {
   try {
     healthySource(); runtimeSize(1920, 1080); runtimeSize(1366, 768); runtimeSize(3840, 2160);
@@ -402,10 +647,21 @@ int main() {
     fullScreenDamage(1920, 1080); fullScreenDamage(1366, 768);
     identicalDamageRefines(); invalidSource(1); invalidSource(2);
     bufferedDamageDrainedWithoutWake();
+    watcherCatchesStreamAddedDuringSnapshot(); watcherIgnoresRemovedSnapshotEntry();
+    watcherDropsLateReplyForRemovedStream(); watcherClearsMissingStreams();
+    watcherExcludesCorkedInternalAndMeterStreams(); watcherRebuildsOnReconnect();
+#ifdef RELAY_AUDIO
+    mixConverterConvertsFormats(); mixConverterRejectsInvalidFormat();
+#endif
+    audioSinkWaitsForCallback(); audioSinkDetachesFromOwnCallback(); audioSinkWaitsForErrorCallback();
 #ifdef __APPLE__
     zeroCopyRefinementPreservesImage();
 #endif
-    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown and invalid frames passed");
+    std::puts("backend source: decoded fresh IDRs, damage, refinement, idle, shutdown, invalid frames, mic demand watcher, audio sink"
+#ifdef RELAY_AUDIO
+              " and mix converter"
+#endif
+              " passed");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "backend source: %s\n", error.what()); return 1;
