@@ -96,6 +96,7 @@ const HOLD_DECAY = 0.05;
 const CLOCK_JUMP_MS = 500;
 type Sample = { time: number; offset: number; late: number };
 let samples: Sample[] = [], lows: Sample[] = [], holdMs = 0;
+let lastPresentAt = -1, rafIntervalMs = 0, lastCaptureTimestamp = -1, captureIntervalMs = 0;
 let buttons = 0, modifiers = 0, x = 0, y = 0, viewOnly = access === 'watch', capsLock = false,
   metaAsCtrl = stored('relay.metaCtrl') === null ? macos() : stored('relay.metaCtrl') === '1';
 const pending = new Map(), decoded: any[] = [], held = new Set<number>(), latched = new Map<number, Element>();
@@ -436,6 +437,8 @@ function reset() {
   backlogSince = null;
   lastCatchUp = -Infinity;
   samples = []; lows = []; holdMs = stats.holdMs = 0;
+  lastPresentAt = -1; rafIntervalMs = 0;
+  lastCaptureTimestamp = -1; captureIntervalMs = 0;
   pending.clear();
   for (const item of decoded) item.frame.close();
   decoded.length = 0;
@@ -477,6 +480,13 @@ function watchPending(current: number) {
 function observeArrival(timestamp: number, arrivedMs: number): number {
   const offset = arrivedMs - timestamp / 1000, last = samples.at(-1);
   if (last && Math.abs(offset - last.offset) > CLOCK_JUMP_MS) { samples = []; lows = []; holdMs = 0; }
+  if (timestamp > 0 && lastCaptureTimestamp > 0) {
+    const captureDt = (timestamp - lastCaptureTimestamp) / 1000;
+    if (captureDt > 0.5 && captureDt <= 100) {
+      captureIntervalMs = captureIntervalMs ? captureIntervalMs * 0.8 + captureDt * 0.2 : captureDt;
+    }
+  }
+  if (timestamp > 0) lastCaptureTimestamp = timestamp;
   const previous = samples.at(-1)?.time ?? arrivedMs, sample = { time: arrivedMs, offset, late: 0 };
   samples.push(sample);
   while (lows.length && lows[lows.length - 1].offset >= offset) lows.pop();
@@ -573,18 +583,39 @@ function trimDecoded(now: number, draws = 0): boolean {
   return true;
 }
 function presentDecoded(item: any): boolean {
-  const now = performance.now(), immediate = !decoded.length && !drawnThisFrame;
+  const now = performance.now(), immediate = !decoded.length && !drawnThisFrame && !oversampled();
   decoded.push(item);
   if (!trimDecoded(now)) return false;
   if (immediate && isDue(decoded[0], now) && !draw(decoded.shift())) return false;
   schedulePresent();
   return true;
 }
+/** True when stream capture cadence exceeds the browser's measured display refresh rate. */
+function oversampled(): boolean {
+  return rafIntervalMs > 0 && captureIntervalMs > 0 && captureIntervalMs < rafIntervalMs * 0.85;
+}
 function present() {
   frameHandle = 0;
   drawnThisFrame = false;
   const now = performance.now();
-  if (!trimDecoded(now, 1)) return;
+  if (lastPresentAt >= 0) {
+    const rafDt = now - lastPresentAt;
+    if (rafDt >= 3 && rafDt <= 50) {
+      rafIntervalMs = rafIntervalMs ? rafIntervalMs * 0.8 + rafDt * 0.2 : rafDt;
+    }
+  }
+  lastPresentAt = now;
+  if (oversampled()) {
+    let due = dueCount(now);
+    while (due > 1) {
+      const dropped = decoded.shift();
+      dropped.frame.close();
+      stats.superseded++;
+      due--;
+      if (!ackFrame(dropped)) return;
+    }
+    backlogSince = null;
+  } else if (!trimDecoded(now, 1)) return;
   let drew = false;
   if (decoded.length && isDue(decoded[0], now)) {
     if (!draw(decoded.shift())) return;

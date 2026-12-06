@@ -585,7 +585,7 @@ test('an ACK reports how long the frame sat in the viewer, in microseconds', () 
   assert.deepEqual(app.sockets[0].waits, [40000]);
 });
 
-function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60 }) {
+function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60, displayRate = 60 }) {
   const app = viewer(), interval = 1000 / rate, base = 50, drawnAt = [], arrivals = [];
   let sequence = 0, lastDrawn = 0;
   for (let capture = 0; capture < seconds * 1000; capture += interval) {
@@ -600,7 +600,7 @@ function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 6
       lastArrival = time;
       next++;
     }
-    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / 60; }
+    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / displayRate; }
     const drawn = traced(app, 'draw').length;
     if (drawn !== lastDrawn) { drawnAt.push(time); lastDrawn = drawn; }
   }
@@ -649,6 +649,22 @@ test('every frame is acknowledged once and in order under stalls', () => {
   assert.ok(acked.length >= frames - 8);
   const closed = traced(app, 'close').slice(0, acked.length);
   assert.deepEqual(closed, [...closed].sort((a, b) => a - b));
+});
+
+test('an oversampled 240 fps stream draws the latest due frame smoothly on both 60 Hz and 120 Hz displays', () => {
+  for (const [displayRate, minUs, maxUs] of [[60, 12_000, 22_000], [120, 4_000, 13_000]]) {
+    const { app, frames } = playout({ seconds: 3, rate: 240, displayRate });
+    const drawn = traced(app, 'draw');
+    const acked = traced(app, 'ack');
+    assert.deepEqual(acked, Array.from({ length: acked.length }, (_, index) => index + 1));
+    assert.ok(acked.length >= frames - 4);
+    const steady = drawn.slice(10, -2);
+    const gapsUs = steady.slice(1).map((stamp, i) => stamp - steady[i]);
+    const maxGapUs = Math.max(...gapsUs);
+    const minGapUs = Math.min(...gapsUs);
+    assert.ok(maxGapUs <= maxUs, `${displayRate} Hz: maxGapUs=${maxGapUs} (min=${minGapUs})`);
+    assert.ok(minGapUs >= minUs, `${displayRate} Hz: minGapUs=${minGapUs} (max=${maxGapUs})`);
+  }
 });
 
 const FRAME_MS = 16.667;
