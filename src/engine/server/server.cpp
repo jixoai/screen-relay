@@ -1054,8 +1054,8 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
               const std::string code = grant_expired ? "unauthorized"
                                      : (!admission.allowed || generation_exhausted) ? "viewer_limit"
                                      : (error.empty() ? "rtc_failed" : error);
-              const unsigned status = grant_expired ? HTTP_STATUS_UNAUTHORIZED
-                                    : (!admission.allowed || generation_exhausted) ? HTTP_STATUS_SERVICE_UNAVAILABLE
+              const unsigned status = grant_expired ? unsigned(HTTP_STATUS_UNAUTHORIZED)
+                                    : (!admission.allowed || generation_exhausted) ? unsigned(HTTP_STATUS_SERVICE_UNAVAILABLE)
                                     : rtcOfferErrorStatus(code);
               const std::string body = "{\"error\":" + jsonString(code) + "}";
               response->image = new std::vector<uint8_t>(body.begin(), body.end());
