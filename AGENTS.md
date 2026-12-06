@@ -23,13 +23,13 @@ To prepare a release:
 5. Run `node scripts/check-version-sync.mjs`. CI runs the same check on every PR.
 6. Open a PR and merge it to `main`.
 
-When the PR merges, the Release workflow checks whether npm already has the version in `package.json`. If it doesn't, it publishes `screen-relay` to npm and creates the `v<version>` GitHub release. The release has no engine binaries: `screen-relay install` builds the engine on each machine. The release body is the text between the markers in `CHANGELOG.md`.
+When the PR merges, the Release workflow checks whether npm, PyPI, and GitHub Releases already have the version in `package.json`. It builds the npm tarball and the Python launcher in `python/` in parallel, tests the built wheel and sdist, and then pauses once at the `Release` environment.
 
-If npm already has the version but the GitHub release is missing, the workflow creates only the release. To retry a failed run, start the workflow from the Actions tab on `main`.
+Approving `Release` runs one publish job that publishes `screen-relay` to npm and `screen-relay` to PyPI without waiting for npm propagation, then creates the `v<version>` GitHub release automatically. The GitHub release has no engine binaries: `screen-relay install` builds the engine on each machine. The release body is the text between the markers in `CHANGELOG.md`.
 
-The workflow also publishes the Python launcher in `python/` to PyPI as `screen-relay` when PyPI doesn't have the version yet. The launcher installs `screen-relay@<version>` into an isolated cache with `npm` and runs it with `node`, so it publishes only after npm has that version, and the build job checks that the wheel runs it. If npm already has the version but PyPI doesn't, the workflow publishes only the launcher.
+Each target is skipped if it already has the version, so retrying a failed run from the Actions tab on `main` publishes only what is missing. If both npm and PyPI already have the version and only the GitHub release is missing, the workflow skips the `Release` approval and creates the release.
 
-Publishing uses npm trusted publishing and PyPI trusted publishing from the `Release` environment, so the workflow needs no npm or PyPI token. The PyPI trusted publisher for `screen-relay` names the `vercel-labs/screen-relay` repository, the `release.yml` workflow, and the `Release` environment. The `Release` environment has required reviewers, so each publish job waits in the Actions run until one of them approves it.
+Publishing uses npm trusted publishing and PyPI trusted publishing from the `Release` environment, so the workflow needs no npm or PyPI token. The PyPI trusted publisher for `screen-relay` names the `vercel-labs/screen-relay` repository, the `release.yml` workflow, and the `Release` environment. The `Release` environment has required reviewers, so the publish job waits once in the Actions run until one of them approves it.
 
 ### Writing the changelog
 
