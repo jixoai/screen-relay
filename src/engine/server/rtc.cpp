@@ -769,24 +769,30 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (state != RtcState::connected || !track || disconnected_at) return;
-      if (awaiting_keyframe && !frame->keyframe) return;
-      bool enqueue = true;
-      if (pending_frames.size() >= max_queued_rtc_frames) {
-        pending_frames.clear();
-        if (!frame->keyframe) {
-          awaiting_keyframe = true;
-          enqueue = false;
-          const auto now = Clock::now();
-          if (now - last_overrun_idr >= rtc_overrun_idr_interval) {
-            last_overrun_idr = now;
-            request_idr = true;
+      const auto maybe_request_idr = [&] {
+        const auto now = Clock::now();
+        if (now - last_overrun_idr >= rtc_overrun_idr_interval) {
+          last_overrun_idr = now;
+          request_idr = true;
+        }
+      };
+      if (awaiting_keyframe && !frame->keyframe) {
+        maybe_request_idr();
+      } else {
+        bool enqueue = true;
+        if (pending_frames.size() >= max_queued_rtc_frames) {
+          pending_frames.clear();
+          if (!frame->keyframe) {
+            awaiting_keyframe = true;
+            enqueue = false;
+            maybe_request_idr();
           }
         }
-      }
-      if (enqueue) {
-        if (frame->keyframe) awaiting_keyframe = false;
-        pending_frames.push_back({frame, generation, sequence});
-        send_cv.notify_one();
+        if (enqueue) {
+          if (frame->keyframe) awaiting_keyframe = false;
+          pending_frames.push_back({frame, generation, sequence});
+          send_cv.notify_one();
+        }
       }
     }
     if (request_idr && callbacks.request_keyframe) callbacks.request_keyframe();

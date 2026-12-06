@@ -794,7 +794,12 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
   if (!answer.ok) throw new Error((await answer.json().catch(() => null))?.error ?? `HTTP ${answer.status}`);
   const locationHeader = answer.headers.get('location');
   const session = locationHeader ? new URL(locationHeader, location.href).href : '/rtc/session';
-  await peer.setRemoteDescription({ type: 'answer', sdp: await answer.text() });
+  try {
+    await peer.setRemoteDescription({ type: 'answer', sdp: await answer.text() });
+  } catch (error) {
+    void deleteRtc(session);
+    throw error;
+  }
   return session;
 }
 /** Watches the active peer connection, keeping the transport state honest and ending the session when it drops. */
