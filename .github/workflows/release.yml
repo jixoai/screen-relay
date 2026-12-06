@@ -191,11 +191,13 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [check-release, publish-npm]
+    needs: [check-release, publish-npm, build-pypi, publish-pypi]
     if: >-
       always() &&
       needs.check-release.outputs.needs_github_release == 'true' &&
-      (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
+      (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped') &&
+      (needs.build-pypi.result == 'success' || needs.build-pypi.result == 'skipped') &&
+      (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

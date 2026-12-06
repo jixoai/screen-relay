@@ -1,8 +1,41 @@
 # screen-relay
 
-## 0.1.6
+## 0.2.0
 
 <!-- release:start -->
+
+### New Features
+
+- Added **hardware-accelerated video encoding**: sessions probe native VideoToolbox on macOS and FFmpeg hardware encoders on Linux and Windows, fall back to `x264` when unavailable, and support frame rates up to 240 fps (#85)
+- Added **opt-in WebRTC transport**: builds compiled with `RTC=1` accept STUN and TURN servers and upgrade browser viewers from WebSocket to WebRTC with automatic fallback (#87, #88)
+- Added **encoder and ICE settings**: select an encoder with `stream.encoder`, `--encoder`, or `SCREEN_RELAY_ENCODER`, and configure STUN or TURN servers with `server.ice_servers`, `--ice-server`, or `SCREEN_RELAY_ICE_SERVERS` (#88)
+- Added **desktop audio**: a session streams the desktop's sound to the viewer over Opus or PCM16, and `screen-relay audio record` saves it to a WAV file (#132, #133, #134, #135)
+- Added **microphone input**: the controlling viewer sends its microphone on demand after per-session approval, and `screen-relay audio inject` plays a WAV or raw PCM file into the session microphone (#133, #134, #135)
+- Added **audio settings**: `audio.*` in `config.yaml`, `up` flags such as `--audio-output` and `--mic`, and matching environment variables (#135)
+- Added a **Python launcher** on PyPI, so `uvx screen-relay` runs the same CLI from Python tooling using its own cache and `node` (#127)
+
+### Improvements
+
+- **Multi-viewer sessions** share one capture and encode pass across connected viewers instead of encoding separately for each viewer (#86)
+- **High-refresh streams** pace oversampled frames to the viewer display's refresh rate and hold `x264` quality at 120 and 240 fps (#85, #87)
+- **Desktop audio** uses a private PulseAudio daemon for managed Linux sessions (or the existing PulseAudio or `pipewire-pulse` server for attached `--display` sessions, and none when audio is disabled), captures natively on macOS 13 and later without a driver, and uses WASAPI on Windows (#133)
+- The **viewer** keeps audio playing while its tab is hidden and suspends the video instead of dropping the connection (#134)
+- The **Node SDK** reports encoder, transfer tier, WebRTC, and audio capabilities, streams live PCM16 audio via `connect({ audio: true })`, and adds `recordAudio()` and `injectAudio()` helpers (#88, #135)
+- The **Vercel Sandbox image** builds on the universal base image with Python 3.14 and `uv` next to Node.js and rebuilds on a daily schedule (#126, #128)
+
+### Documentation
+
+- Added **encoder, WebRTC, and audio guides** across the CLI, configuration, protocol, SDK, platform, and troubleshooting docs and agent skills (#88, #135)
+
+### Contributors
+
+- @erulkey
+- @lahfir
+- @scotttrinh
+
+<!-- release:end -->
+
+## 0.1.6
 
 ### Bug Fixes
 
@@ -24,8 +57,6 @@
 
 - @ctate
 - @lahfir
-
-<!-- release:end -->
 
 ## 0.1.5
 
