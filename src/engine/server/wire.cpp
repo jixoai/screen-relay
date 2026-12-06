@@ -140,6 +140,13 @@ RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
 size_t rtcOfferSlots(const RtcAdmission& admission) {
   return admission.allowed && !admission.replace ? 1 : 0;
 }
+bool rtcOfferCanPreempt(uint64_t pendingGrantId, uint64_t callerGrantId) {
+  return callerGrantId == 0 && pendingGrantId != 0;
+}
+bool rtcOfferUploadAllowed(bool callerHasUpload, size_t activeUploads, uint64_t callerGrantId) {
+  if (callerHasUpload) return false;
+  return callerGrantId == 0 || activeUploads < max_viewers;
+}
 RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClosed) {
   if (settled) return hasAnswer ? RtcOfferOutcome::answered : RtcOfferOutcome::failed;
   return sessionClosed ? RtcOfferOutcome::failed : RtcOfferOutcome::waiting;

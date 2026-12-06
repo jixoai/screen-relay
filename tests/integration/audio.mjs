@@ -37,13 +37,43 @@ async function expectAudioState() {
   await sleep(400);
 }
 
+/** Builds a 21-byte NSL1 type 11 track mask message. */
+function trackMaskMessage(generation, mask) {
+  const message = Buffer.alloc(21);
+  message.write('NSL1', 0, 'ascii');
+  message[4] = 1;
+  message[5] = 11;
+  message.writeUInt32BE(generation, 8);
+  message.writeUInt32BE(1, 16);
+  message[20] = mask;
+  return message;
+}
+
 await expectAudioState();
 await expectAudioState();
+
+const controller = await connect('/stream?audio=pcm&video=0', token);
+assert.ok(controller, 'the controlling audio stream did not open');
+const initial = await controller.next(2000);
+assert.ok(initial && header(initial).type === 10, 'controlling audio stream did not start with type 10');
+const generation = header(initial).generation;
+controller.send(trackMaskMessage(generation, 0x06));
+await sleep(200);
+const control = await connect('/control', token);
+assert.ok(control, 'another controller could not open /control after release_input');
+const ready = await control.next(2000);
+assert.ok(ready && header(ready).type === 4, '/control did not receive controlReady');
+controller.send(trackMaskMessage(generation, 0x03));
+await Promise.race([controller.done, sleep(2000)]);
+assert.equal(controller.closed, true, 'resuming a viewer whose input was taken did not close it');
+assert.equal(controller.closeCode, 4001, 'resuming a viewer whose input was taken must close with CLOSE_TAKEN');
+control.close();
+await sleep(400);
 
 const legacy = await connect('/stream?view=1', token);
 assert.ok(legacy, 'the legacy stream did not open');
 await sleep(1000);
 assert.ok(!legacy.received.some((message) => [8, 9, 10, 11].includes(message[5])), 'the legacy stream received an audio message');
 legacy.close();
-console.log('Audio: every audio stream starts with type 10, legacy streams receive none');
+console.log('Audio: every audio stream starts with type 10, busy resume closes with 4001, legacy streams receive none');
 process.exit(0);

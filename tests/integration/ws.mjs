@@ -1,6 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 
+/** Wraps one client-to-server binary NSL1 payload in a masked WebSocket binary frame. */
+function binaryFrame(message) {
+  const mask = randomBytes(4);
+  const masked = Buffer.from(message);
+  for (let index = 0; index < masked.length; index++) masked[index] ^= mask[index % 4];
+  const header = masked.length < 126
+    ? Buffer.from([0x82, 0x80 | masked.length])
+    : Buffer.from([0x82, 0xfe, masked.length >> 8, masked.length & 0xff]);
+  return Buffer.concat([header, mask, masked]);
+}
+
 /** Builds the 20-byte NSL1 ACK for a frame, wrapped in a masked WebSocket binary frame. */
 function ack(generation, sequence) {
   const message = Buffer.alloc(20);
@@ -9,9 +20,7 @@ function ack(generation, sequence) {
   message[5] = 2;
   message.writeUInt32BE(generation, 8);
   message.writeUInt32BE(sequence, 12);
-  const mask = randomBytes(4);
-  for (let index = 0; index < message.length; index++) message[index] ^= mask[index % 4];
-  return Buffer.concat([Buffer.from([0x82, 0x80 | message.length]), mask, message]);
+  return binaryFrame(message);
 }
 
 /**
@@ -33,7 +42,9 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
         let notify = () => {};
         const connection = {
           closed: false,
+          closeCode: 0,
           received,
+          send: (payload) => socket.write(binaryFrame(payload)),
           next: (ms) => new Promise((done) => {
             const timer = setTimeout(() => { notify = () => {}; done(null); }, ms);
             notify = () => {
@@ -57,7 +68,12 @@ export function createWebSocketClient(address, port, { retain = true } = {}) {
               else if (length === 127) { if (buffer.length < 10) return; length = Number(buffer.readBigUInt64BE(2)); offset = 10; }
               if (buffer.length < offset + length) return;
               const opcode = buffer[0] & 15, payload = buffer.subarray(offset, offset + length);
-              if (opcode === 8) { socket.destroy(); end(); return; }
+              if (opcode === 8) {
+                if (payload.length >= 2) connection.closeCode = payload.readUInt16BE(0);
+                socket.destroy();
+                end();
+                return;
+              }
               if (opcode === 2 && payload.length >= 20 && payload.toString('ascii', 0, 4) === 'NSL1') {
                 if (payload[5] === 1) socket.write(ack(payload.readUInt32BE(8), payload.readUInt32BE(12)));
                 if (retain) { received.push(payload); notify(); }

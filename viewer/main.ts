@@ -53,7 +53,9 @@ const trustedPage = location.protocol === 'https:' || isLoopback(location.hostna
 let cursorAvailable = false, cursorHotX = 0, cursorHotY = 0, pointerPosition: any;
 /** Projects the remote cursor onto whichever surface shows the stream, so it lands on the same spot over WebRTC and on the canvas. */
 function renderCursor() {
-  canvas.style.cursor = cursorAvailable && ready ? 'none' : 'default';
+  const pointer = cursorAvailable && ready ? 'none' : 'default';
+  canvas.style.cursor = isRtcActive() ? 'default' : pointer;
+  video.style.cursor = isRtcActive() ? pointer : 'default';
   const [r, w, h] = isRtcActive() ? videoRect() : [canvas.getBoundingClientRect(), canvas.width, canvas.height];
   const p = pointerPosition;
   cursor.hidden = !cursorAvailable || !ready || !p || p.pointerType === 'touch' || !(w > 0) || !(h > 0) ||
@@ -236,7 +238,8 @@ async function pullRemoteClipboard(manual = false): Promise<void> {
   }
 }
 function remoteClipboardChanged(gen: number) {
-  if (!generation || gen !== generation) return;
+  const active = currentGeneration();
+  if (!active || gen !== active) return;
   clipboardRevision++;
   settleAwaitingCopy(true);
   if (document.hasFocus() && navigator.clipboard?.writeText) pullRemoteClipboard().catch(() => {});

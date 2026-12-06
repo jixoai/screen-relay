@@ -691,6 +691,15 @@ int main() {
     assert(rtcOfferErrorStatus("rtc_failed") == HTTP_STATUS_SERVICE_UNAVAILABLE);
     assert(rtcOfferErrorStatus("no_answer") == HTTP_STATUS_SERVICE_UNAVAILABLE);
     assert(rtcOfferErrorStatus("rtc_timeout") == HTTP_STATUS_SERVICE_UNAVAILABLE);
+    assert(rtcOfferCanPreempt(7, 0));
+    assert(!rtcOfferCanPreempt(0, 0));
+    assert(!rtcOfferCanPreempt(0, 7));
+    assert(!rtcOfferCanPreempt(7, 8));
+    assert(rtcOfferUploadAllowed(false, 0, 7));
+    assert(!rtcOfferUploadAllowed(true, 1, 7));
+    assert(!rtcOfferUploadAllowed(false, max_viewers, 7));
+    assert(rtcOfferUploadAllowed(false, max_viewers, 0));
+    assert(!rtcOfferUploadAllowed(true, max_viewers, 0));
   }
 #ifdef RELAY_RTC
   {
