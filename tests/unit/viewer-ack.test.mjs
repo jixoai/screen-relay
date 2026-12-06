@@ -1975,3 +1975,15 @@ test('Opus microphone frames drop once the WebSocket holds six of them unsent, a
   frame();
   assert.deepEqual(ws.mic, [60, 200]);
 });
+
+test('an audio-enabled viewer closed with CLOSE_BUSY switches to view-only immediately', async () => {
+  const app = viewer({ audio: fakeAudio() });
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1&audio=1');
+  app.sockets[0].onopen();
+  app.sockets[0].onclose({ code: 4003, reason: 'busy' });
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.equal(app.sockets[1].url, 'ws://localhost/stream?view=1&audio=1');
+});

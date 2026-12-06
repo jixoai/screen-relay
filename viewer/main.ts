@@ -1,5 +1,5 @@
 import {
-  CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
+  CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
   encodeTrackMask, h264Codec, isLoopback, parseMessage, socketTarget, streamPath, validToken, type InputEvent, type Message,
 } from '../src/protocol/index.js';
 import {
@@ -1793,10 +1793,15 @@ function openWs(current: number) {
       setStatus('Viewer link expired or was revoked');
       return;
     }
-    if (e.code === CLOSE_TAKEN) retry = 0;
-    if ((!opened || e.code === CLOSE_TAKEN) && !viewOnly) {
+    if (e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) retry = 0;
+    if ((!opened || e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY) && !viewOnly) {
       viewOnly = true;
       applyControl();
+      if (e.code === CLOSE_BUSY) {
+        setStatus('Control busy · connecting view-only');
+        connect();
+        return;
+      }
     }
     if (document.hidden && audio.video.state !== 'suspended') {
       setStatus('Paused while hidden');
