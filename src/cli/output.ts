@@ -70,9 +70,19 @@ export function formatStatus(name: string, session: Record<string, any>, args: O
   for (const key of ['url', 'display', 'waylandDisplay', 'resolution', 'fps', 'logs', 'token']) {
     if (session[key] !== undefined) lines.push(row(labels[key], session[key], args));
   }
+  lines.push(...audioRows(session.capabilities, args));
   if (session.error) lines.push(row('Error', session.error.message, args));
   if (session.health) lines.push(row('Health', session.health.message, args));
   return lines.join('\n');
+}
+
+/** Returns the desktop audio and microphone availability rows, or nothing when capabilities do not report audio. */
+export function audioRows(capabilities: Record<string, any> | null | undefined, args: OutputOptions = {}): string[] {
+  if (!capabilities || (capabilities.audio === undefined && !capabilities.audio_info)) return [];
+  const info = capabilities.audio_info;
+  const output = info ? Boolean(info.output) : Boolean(capabilities.audio);
+  const microphone = Boolean(info?.microphone);
+  return [row('Audio output', output ? 'available' : 'unavailable', args), row('Microphone', microphone ? 'available' : 'unavailable', args)];
 }
 
 export function formatRemoteStatus(url: string, capabilities: Capabilities | null, metrics: Status | null, args: OutputOptions = {}): string {
@@ -81,6 +91,7 @@ export function formatRemoteStatus(url: string, capabilities: Capabilities | nul
   return [
     row('URL', url, args), row('State', 'ready', args), row('Backend', backend.trim() ? backend : '?', args),
     row('Resolution', screenResolution(capabilities) ?? '?', args), row('Frames encoded', isCount(frames) ? frames : '?', args),
+    ...audioRows(capabilities as Record<string, any> | null, args),
   ].join('\n');
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio.hpp"
 #include "ice.hpp"
 #include <libwebsockets.h>
 #include <chrono>
@@ -16,6 +17,8 @@ struct Config {
   unsigned fps = 60;
   uint64_t bitrate_min = 1000000, bitrate_start = 8000000, bitrate_max = 40000000;
   bool proxy = false, insecure_local = false, check = false;
+  bool audio_output = true, mic = true, audio_attached = false;
+  AudioPolicy audio_policy;
   std::vector<std::string> allowed_origins;
   std::vector<IceServer> ice_servers;
 };

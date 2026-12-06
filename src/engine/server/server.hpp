@@ -28,9 +28,9 @@ struct HttpResponse {
   std::vector<uint8_t>* image;
   std::string* upload;
   size_t offset;
-  Socket socket;
+  Target target;
   uint64_t upload_expected, grant_id, rtc_session_id;
-  bool image_headers, clipboard, input_reply, input_headers, closing, rtc_offer;
+  bool image_headers, input_reply, input_headers, closing, rtc_offer;
   unsigned reply_status, image_status;
   const char* image_type;
 };
@@ -59,6 +59,7 @@ struct Server {
     lws* viewer = nullptr;
     std::shared_ptr<StreamHub::Subscriber> sub;
     uint16_t width = 0, height = 0;
+    AudioStatus audio_status{};
   };
 
   Config config;
@@ -87,6 +88,8 @@ struct Server {
 #ifdef RELAY_RTC
   /** Explicit stage of an in-flight POST /rtc offer before promotion to an active session. */
   enum class RtcOfferStage : uint8_t { none, gathering };
+  /** Input lease of one RTC session; a released lease is never auto-assigned until the session reclaims it. */
+  enum class InputLease : uint8_t { idle, held, released };
   struct ActiveRtcSession {
     uint64_t session_id = 0;
     std::shared_ptr<RtcSession> session;
@@ -94,8 +97,9 @@ struct Server {
     uint64_t subscriber_id = 0;
     uint64_t grant_id = 0;
     bool can_input = false;
-    bool owns_input = false;
+    InputLease lease = InputLease::idle;
     bool can_receive_clipboard = false;
+    AudioStatus audio_status{};
   };
   struct PendingRtcOffer {
     RtcOfferStage stage = RtcOfferStage::none;
@@ -123,9 +127,19 @@ struct Server {
   void abortPendingRtc(bool evictClient, uint16_t code = LWS_CLOSE_STATUS_POLICY_VIOLATION,
                        const char* reason = "grant ended");
   void closeActiveRtc(size_t index);
+  ActiveRtcSession* pickRtcInputOwner();
   void assignRtcInput();
 #endif
-  int startStream(lws* wsi, Socket socket, const ConnectionPlan& plan, bool clipboardNotices);
+  int startStream(lws* wsi, const Target& target, const ConnectionPlan& plan);
+  /** Whether sub currently owns the desktop input. */
+  bool ownsInput(const std::shared_ptr<StreamHub::Subscriber>& sub) const;
+  /** The id of the subscriber that owns input right now, 0 when none does. */
+  uint64_t inputOwnerId() const;
+  /** Tells StreamHub which subscriber owns input and the microphone. */
+  void syncInputOwner();
+  /** Applies a type 11 track mask to the socket's subscriber and its input state. */
+  bool trackMessage(ViewerSlot& slot, uint8_t byte);
+  void applyTracks(const std::shared_ptr<StreamHub::Subscriber>& sub, const TrackMask& mask);
   void updateSlotFlow(ViewerSlot& slot);
   int writeSlot(ViewerSlot& slot);
   void release();

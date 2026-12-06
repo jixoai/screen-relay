@@ -43,7 +43,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
-            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev
+            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
       - name: Install Wayland build dependencies
         if: matrix.runner == 'ubuntu-24.04'
         run: sudo apt-get install -y --no-install-recommends libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
@@ -69,8 +71,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake ninja-build \
             libssl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
-            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
       - name: Cache libdatachannel
         id: cache-libdatachannel
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -115,7 +119,7 @@ jobs:
           install: >-
             make diffutils
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-libwebsockets mingw-w64-ucrt-x86_64-x264 mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libwebsockets mingw-w64-ucrt-x86_64-x264 mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-opus
       - run: make -j"$(nproc)" relay-engine
       - run: make test
 
@@ -184,7 +188,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build dependencies
-        run: brew install pkgconf x264 libwebsockets ffmpeg
+        run: brew install pkgconf x264 libwebsockets ffmpeg opus
       - run: make -j"$(sysctl -n hw.ncpu)" relay-engine
       - run: make test
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

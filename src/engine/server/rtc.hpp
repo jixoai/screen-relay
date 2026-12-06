@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio.hpp"
 #include "core/capture.hpp"
 #include "ice.hpp"
 #include <array>
@@ -75,6 +76,23 @@ class RtcSession {
   std::deque<RtcAck> takeAcks();
   /** Drains 16-byte input records received on the input data channel. */
   std::deque<std::array<uint8_t, 16>> takeInput();
+  /** Queues one desktop audio frame for the audio track, dropping the oldest when the queue is full. */
+  void pushAudio(const std::shared_ptr<const AudioFrame>& frame);
+  /** Stores the latest type 10 audio state until the events channel sends it. */
+  void pushAudioState(uint32_t generation, uint8_t flags, uint16_t revision);
+  /** One type 11 track mask with the viewer generation that sent it. */
+  struct RtcTrackMask {
+    uint32_t generation = 0;
+    uint8_t mask = 0;
+  };
+  /** Drains type 11 track masks received on the events channel. */
+  std::deque<RtcTrackMask> takeTrackMasks();
+  /** Drains Opus payloads received on the audio track. */
+  std::deque<std::vector<uint8_t>> takeMic();
+  /** True when the answer sends desktop audio; set once when the offer settles. */
+  bool audioNegotiated() const;
+  /** True when the answer receives mic audio; set once when the offer settles. */
+  bool micNegotiated() const;
   /** Transitions to closed and tears down the PeerConnection cleanly. */
   void close();
   RtcState state() const;

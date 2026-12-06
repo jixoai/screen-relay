@@ -5,6 +5,9 @@
 #include "server/rtc.hpp"
 #include "server/wire.hpp"
 #include <libwebsockets.h>
+#ifdef RELAY_RTC
+#include <rtc/rtc.hpp>
+#endif
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -12,9 +15,11 @@
 #include <fstream>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -66,6 +71,73 @@ static bool engineConfig(const std::vector<std::string>& options, relay::Config&
   config = std::move(parsed);
   return true;
 }
+
+#ifdef RELAY_RTC
+namespace {
+using namespace relay;
+using OfferClock = std::chrono::steady_clock;
+
+/** One-shot flag with a bounded wait for cross-thread signalling. */
+struct Flag {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool raised = false;
+  void raise() {
+    std::lock_guard<std::mutex> lock(mutex);
+    raised = true;
+    cv.notify_all();
+  }
+  bool wait(std::chrono::seconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout, [this] { return raised; });
+  }
+};
+
+uint64_t offerNowUs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(OfferClock::now().time_since_epoch()).count());
+}
+
+/** Gathers a client offer and returns its SDP, or an empty string when gathering does not finish in time. */
+std::string gatherOffer(const std::shared_ptr<rtc::PeerConnection>& pc) {
+  pc->setLocalDescription();
+  const auto deadline = OfferClock::now() + std::chrono::seconds(5);
+  while (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete && OfferClock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto local = pc->localDescription();
+  if (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete || !local) return {};
+  return std::string(*local);
+}
+
+/** Starts the offer and polls the answer gate for up to five seconds. */
+bool settleAnswer(RtcSession& session, const std::string& offer, std::string& answer, std::string& error) {
+  session.startOffer(offer);
+  const auto deadline = OfferClock::now() + std::chrono::seconds(5);
+  while (OfferClock::now() < deadline) {
+    if (session.takeAnswer(answer, error)) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+/** The direction of the first audio media in an answer, or Unknown when the answer has none. */
+rtc::Description::Direction answerAudioDirection(const std::string& sdp) {
+  rtc::Description answer(sdp, rtc::Description::Type::Answer);
+  for (int i = 0; i < answer.mediaCount(); ++i) {
+    const auto entry = answer.media(i);
+    if (!std::holds_alternative<rtc::Description::Media*>(entry)) continue;
+    const auto* media = std::get<rtc::Description::Media*>(entry);
+    if (media && media->type() == "audio") return media->direction();
+  }
+  return rtc::Description::Direction::Unknown;
+}
+
+std::shared_ptr<RtcSession> makeRtcSession(bool can_send_input) {
+  RtcCallbacks callbacks;
+  return std::make_shared<RtcSession>(std::vector<IceServer>{}, can_send_input, false, std::move(callbacks));
+}
+}
+#endif
 
 int main() {
   using namespace relay;
@@ -242,17 +314,33 @@ int main() {
     const unsigned char zero[44] = {};
     assert(std::memcmp(first + 256, zero, sizeof(zero)) != 0);
   }
-  const auto target = [](const char* text, Socket socket, bool clipboard) {
+  const auto target = [](const char* text, Socket socket, bool clipboard, AudioFormat audio, bool video) {
     const auto parsed = viewerTarget(text);
-    return parsed.socket == socket && parsed.clipboard == clipboard;
+    return parsed.socket == socket && parsed.clipboard == clipboard && parsed.audio == audio && parsed.video == video;
   };
-  assert(target("/stream?view=1", Socket::watch, false) && target("/stream", Socket::stream, false));
-  assert(target("/stream?clipboard=1", Socket::stream, true) && target("/stream?take=1", Socket::take, false));
-  assert(target("/stream?take=1&clipboard=1", Socket::take, true) && target("/control", Socket::control, false));
+  assert(target("/control", Socket::control, false, AudioFormat::none, true));
+  assert(target("/stream", Socket::stream, false, AudioFormat::none, true));
+  assert(target("/stream?view=1", Socket::watch, false, AudioFormat::none, true));
+  assert(target("/stream?take=1", Socket::take, false, AudioFormat::none, true));
+  assert(target("/stream?clipboard=1", Socket::stream, true, AudioFormat::none, true));
+  assert(target("/stream?take=1&clipboard=1", Socket::take, true, AudioFormat::none, true));
+  assert(target("/stream?audio=1", Socket::stream, false, AudioFormat::opus, true));
+  assert(target("/stream?audio=pcm", Socket::stream, false, AudioFormat::pcm, true));
+  assert(target("/stream?view=1&audio=1", Socket::watch, false, AudioFormat::opus, true));
+  assert(target("/stream?view=1&audio=pcm&video=0", Socket::watch, false, AudioFormat::pcm, false));
+  assert(target("/stream?audio=pcm&video=0", Socket::stream, false, AudioFormat::pcm, false));
+  assert(target("/stream?take=1&clipboard=1&audio=1", Socket::take, true, AudioFormat::opus, true));
+  assert(target("/stream?take=1&audio=1&video=0", Socket::take, false, AudioFormat::opus, false));
+  assert(target("/stream?clipboard=1&audio=pcm", Socket::stream, true, AudioFormat::pcm, true));
   for (const char* text : {"/", "/stream?view=0", "/stream?view=1&x=2", "/control?view=1", "/stream?control=1",
                            "/stream?take=0", "/control?take=1", "/stream?view=1&take=1", "/stream?clipboard=0",
-                           "/stream?view=1&clipboard=1", "/control?clipboard=1", "/stream?clipboard=1&take=1"}) {
-    assert(target(text, Socket::none, false));
+                           "/stream?view=1&clipboard=1", "/control?clipboard=1", "/stream?clipboard=1&take=1",
+                           "/stream?", "/stream?video=0", "/stream?audio=2", "/stream?audio=opus",
+                           "/stream?audio=1&audio=1", "/stream?audio=1&audio=pcm", "/stream?video=0&audio=1",
+                           "/stream?audio=1&take=1", "/stream?audio=1&video=1", "/stream?view=1&view=1",
+                           "/stream?&audio=1", "/stream?audio=1&", "/streams", "/stream/x", "/control?audio=1",
+                           "/stream?Audio=1", "/stream?view=1&take=1&audio=1"}) {
+    assert(viewerTarget(text).socket == Socket::none);
   }
   {
     struct Row { Socket socket; size_t viewerCount; bool owns, control, open, closeStream, closeControl; };
@@ -292,6 +380,26 @@ int main() {
     assert(connectionPlan(Socket::take, max_viewers, true, false, grantLimit, false, true).open);
     assert(connectionPlan(Socket::control, grantLimit, false, false, grantLimit, true, false).open);
   }
+  {
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, true, false) == OpenOutcome::accept);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, true, true) == OpenOutcome::accept);
+    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::control, false, AudioFormat::none, true}, false, false) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, true, AudioFormat::opus, true}, false, true) == OpenOutcome::busy);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::take, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::none, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::watch, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::take, false, AudioFormat::opus, true}, false, true) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::none, false, AudioFormat::none, true}, false, false) == OpenOutcome::reject);
+    assert(openOutcome(Target{Socket::stream, false, AudioFormat::pcm, false}, false, false) == OpenOutcome::reject);
+    assert(inboundLimit(AudioFormat::none) == 36);
+    assert(inboundLimit(AudioFormat::opus) == max_audio_inbound);
+    assert(inboundLimit(AudioFormat::pcm) == max_audio_inbound);
+  }
   assert(clipboardLength("", length) == HTTP_STATUS_LENGTH_REQUIRED && clipboardLength("x", length) == HTTP_STATUS_BAD_REQUEST);
   assert(!clipboardLength("0", length) && length == 0);
   assert(!clipboardLength("262144", length) && clipboardLength("262145", length) == HTTP_STATUS_REQ_ENTITY_TOO_LARGE);
@@ -307,6 +415,51 @@ int main() {
     clipboardNotice(notice, 1, 9);
     const uint8_t expected[] = {0, 'N', 'S', 'L', '1', 1, 7, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0};
     assert(notice == std::vector<uint8_t>(expected, expected + sizeof(expected)));
+  }
+  {
+    const auto hex = [](const std::vector<uint8_t>& bytes) {
+      static const char digits[] = "0123456789abcdef";
+      std::string text;
+      for (uint8_t byte : bytes) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+      return text;
+    };
+    std::vector<uint8_t> audio;
+    AudioFrame frame;
+    frame.capture_us = 0x0001020304050607ULL;
+    frame.opus = {0xaa, 0xbb};
+    assert(audioMessage(audio, 0, 5, 7, AudioFormat::opus, frame));
+    assert(hex(audio) == "4e534c310108000000000005000000070000000a0001020304050607aabb");
+    frame.pcm = {0x01, 0x02, 0x03, 0x04};
+    assert(audioMessage(audio, 0, 5, 7, AudioFormat::pcm, frame));
+    assert(hex(audio) == "4e534c310108000100000005000000070000000c000102030405060701020304");
+    audioStateMessage(audio, 0, 3, 0x2b, 0x0102);
+    assert(hex(audio) == "4e534c31010a00000000000300000000000000032b0102");
+    assert(audioMessage(audio, size_t(LWS_PRE), 5, 7, AudioFormat::opus, frame));
+    assert(audio.size() == size_t(LWS_PRE) + 30);
+    bool zeroPre = true;
+    for (size_t i = 0; i < size_t(LWS_PRE); ++i) zeroPre = zeroPre && audio[i] == 0;
+    assert(zeroPre);
+    assert(hex(std::vector<uint8_t>(audio.begin() + LWS_PRE, audio.end())) ==
+           "4e534c310108000000000005000000070000000a0001020304050607aabb");
+    assert(!audioMessage(audio, 0, 5, 0, AudioFormat::opus, frame));
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::none, frame));
+    AudioFrame empty;
+    empty.capture_us = 1;
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::opus, empty));
+    AudioFrame two;
+    two.capture_us = 1;
+    two.pcm = {0x01, 0x02};
+    assert(!audioMessage(audio, 0, 5, 7, AudioFormat::pcm, two));
+    for (uint8_t byte = 0; byte < 8; ++byte) {
+      TrackMask mask;
+      assert(trackMask(byte, mask));
+      assert(mask.video == bool(byte & track_video) && mask.audio == bool(byte & track_audio) &&
+             mask.release_input == bool(byte & track_release_input));
+    }
+    TrackMask mask;
+    assert(!trackMask(8, mask) && !trackMask(0xff, mask));
+    TrackMask six;
+    assert(trackMask(6, six) && !six.video && six.audio && six.release_input);
   }
   {
     struct Fake final : ClipboardBackend {
@@ -372,6 +525,34 @@ int main() {
     error.clear();
     assert(!engineConfig({"--encoder", value}, engine, &error));
   }
+  assert(engineConfig({}, engine) && engine.audio_output && engine.mic && !engine.audio_attached &&
+         engine.audio_policy.background_continue && engine.audio_policy.echo_cancellation &&
+         engine.audio_policy.noise_suppression && engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--audio-output", "auto"}, engine) && engine.audio_output);
+  assert(engineConfig({"--audio-output", "off"}, engine) && !engine.audio_output);
+  assert(engineConfig({"--mic", "on-demand"}, engine) && engine.mic);
+  assert(engineConfig({"--mic", "off"}, engine) && !engine.mic);
+  assert(engineConfig({"--audio-background", "continue"}, engine) && engine.audio_policy.background_continue);
+  assert(engineConfig({"--audio-background", "pause"}, engine) && !engine.audio_policy.background_continue);
+  assert(engineConfig({"--echo-cancellation", "on"}, engine) && engine.audio_policy.echo_cancellation);
+  assert(engineConfig({"--echo-cancellation", "off"}, engine) && !engine.audio_policy.echo_cancellation);
+  assert(engineConfig({"--noise-suppression", "on"}, engine) && engine.audio_policy.noise_suppression);
+  assert(engineConfig({"--noise-suppression", "off"}, engine) && !engine.audio_policy.noise_suppression);
+  assert(engineConfig({"--auto-gain-control", "on"}, engine) && engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--auto-gain-control", "off"}, engine) && !engine.audio_policy.auto_gain_control);
+  assert(engineConfig({"--audio-attached", "--fps", "30"}, engine) && engine.audio_attached && engine.fps == 30);
+  for (const auto& [options, message] : std::vector<std::pair<std::vector<std::string>, const char*>>{
+         {{"--audio-output", "on"}, "--audio-output must be auto or off"},
+         {{"--mic", "on"}, "--mic must be on-demand or off"},
+         {{"--audio-background", "stop"}, "--audio-background must be continue or pause"},
+         {{"--echo-cancellation", "yes"}, "--echo-cancellation must be on or off"},
+         {{"--noise-suppression", "maybe"}, "--noise-suppression must be on or off"},
+         {{"--auto-gain-control", "1"}, "--auto-gain-control must be on or off"}}) {
+    error.clear();
+    assert(!engineConfig(options, engine, &error) && error == message);
+  }
+  error.clear();
+  assert(!engineConfig({"--mic"}, engine, &error) && error == "Missing value for --mic");
   {
     IceServer server;
     assert(parseIceServer("stun:stun.example.com", server) && server.raw == "stun:stun.example.com" && server.url == "stun:stun.example.com" &&
@@ -520,6 +701,183 @@ int main() {
     assert(rtcOfferUploadAllowed(false, max_viewers, 0));
     assert(!rtcOfferUploadAllowed(true, max_viewers, 0));
   }
+#ifdef RELAY_RTC
+  {
+    struct DirectionCase {
+      std::optional<rtc::Description::Direction> audio_direction;
+      bool can_send_input;
+      rtc::Description::Direction answer_audio_direction;
+      bool audio_negotiated;
+      bool mic_negotiated;
+    };
+    using Direction = rtc::Description::Direction;
+    const DirectionCase cases[] = {
+      {Direction::SendRecv, true, Direction::SendRecv, true, true},
+      {Direction::SendRecv, false, Direction::SendOnly, true, false},
+      {Direction::RecvOnly, true, Direction::SendOnly, true, false},
+      {std::nullopt, true, Direction::Unknown, false, false},
+    };
+    for (const auto& test : cases) {
+      auto pc = std::make_shared<rtc::PeerConnection>();
+      rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+      video.addH264Codec(102);
+      auto video_track = pc->addTrack(video); (void)video_track;
+      std::shared_ptr<rtc::Track> audio_track;
+      if (test.audio_direction) {
+        rtc::Description::Audio audio("1", *test.audio_direction);
+        audio.addOpusCodec(111);
+        audio_track = pc->addTrack(audio);
+      }
+      const auto offer = gatherOffer(pc);
+      assert(!offer.empty());
+      auto session = makeRtcSession(test.can_send_input);
+      std::string answer, error;
+      assert(settleAnswer(*session, offer, answer, error) && error.empty());
+      assert(answerAudioDirection(answer) == test.answer_audio_direction);
+      assert(session->audioNegotiated() == test.audio_negotiated && session->micNegotiated() == test.mic_negotiated);
+      session->close();
+    }
+  }
+  {
+    auto pc = std::make_shared<rtc::PeerConnection>();
+    rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(102);
+    auto video_track = pc->addTrack(video); (void)video_track;
+    constexpr uint32_t client_ssrc = 0x11112222;
+    rtc::Description::Audio audio("1", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111);
+    audio.addSSRC(client_ssrc, "client", "client-audio", "client-audio");
+    auto audio_track = pc->addTrack(audio);
+    auto client_config = std::make_shared<rtc::RtpPacketizationConfig>(client_ssrc, "client", 111, rtc::OpusRtpPacketizer::DefaultClockRate);
+    auto client_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(client_config);
+    client_packetizer->addToChain(std::make_shared<rtc::OpusRtpDepacketizer>());
+    audio_track->setMediaHandler(client_packetizer);
+
+    struct ReceivedFrames {
+      std::mutex mutex;
+      std::vector<uint32_t> timestamps;
+    };
+    auto received = std::make_shared<ReceivedFrames>();
+    audio_track->onFrame([received](rtc::binary data, rtc::FrameInfo info) {
+      (void)data;
+      std::lock_guard<std::mutex> lock(received->mutex);
+      received->timestamps.push_back(info.timestamp);
+    });
+
+    auto events = pc->createDataChannel("events");
+    struct ReceivedEvents {
+      std::mutex mutex;
+      std::vector<std::vector<uint8_t>> messages;
+    };
+    auto messages = std::make_shared<ReceivedEvents>();
+    events->onMessage([messages](rtc::message_variant message) {
+      const auto* bytes = std::get_if<rtc::binary>(&message);
+      if (!bytes) return;
+      std::vector<uint8_t> copied(bytes->size());
+      std::memcpy(copied.data(), bytes->data(), bytes->size());
+      std::lock_guard<std::mutex> lock(messages->mutex);
+      messages->messages.push_back(std::move(copied));
+    });
+
+    const auto offer = gatherOffer(pc);
+    assert(!offer.empty());
+    auto session = makeRtcSession(true);
+    std::string answer, error;
+    assert(settleAnswer(*session, offer, answer, error) && !answer.empty() && error.empty());
+    assert(session->audioNegotiated() && session->micNegotiated());
+
+    auto connected = std::make_shared<Flag>();
+    pc->onStateChange([connected](rtc::PeerConnection::State state) {
+      if (state == rtc::PeerConnection::State::Connected) connected->raise();
+    });
+    pc->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
+    const bool client_connected = connected->wait(std::chrono::seconds(10));
+    bool engine_connected = false;
+    const auto engine_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (!engine_connected && OfferClock::now() < engine_deadline) {
+      engine_connected = session->everConnected();
+      if (!engine_connected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!client_connected || !engine_connected) {
+      std::fprintf(stderr, "RTC loopback: ICE could not connect on loopback (engine %s)\n", rtcStateName(session->state()));
+      return 1;
+    }
+    auto events_open = std::make_shared<Flag>();
+    if (events->isOpen()) events_open->raise();
+    else events->onOpen([events_open] { events_open->raise(); });
+    assert(events_open->wait(std::chrono::seconds(10)));
+
+    const std::vector<uint8_t> mic_payload = {0xf8, 0xff, 0xfe, 0x01};
+    for (int i = 0; i < 3; ++i) {
+      audio_track->sendFrame(reinterpret_cast<const std::byte*>(mic_payload.data()), mic_payload.size(),
+                             rtc::FrameInfo(uint32_t(i)));
+    }
+    bool mic_ok = false;
+    const auto mic_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (!mic_ok && OfferClock::now() < mic_deadline) {
+      for (const auto& payload : session->takeMic()) if (payload == mic_payload) mic_ok = true;
+      if (!mic_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(mic_ok);
+
+    const uint64_t base = offerNowUs();
+    for (int i = 0; i < 12; ++i) {
+      auto frame = std::make_shared<AudioFrame>();
+      frame->capture_us = base + uint64_t(i) * 20000;
+      frame->opus = {0xf8, 0xff, 0xfe};
+      session->pushAudio(frame);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::vector<uint32_t> stamps;
+    const auto audio_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (stamps.size() < 5 && OfferClock::now() < audio_deadline) {
+      {
+        std::lock_guard<std::mutex> lock(received->mutex);
+        stamps = received->timestamps;
+      }
+      if (stamps.size() < 5) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(stamps.size() >= 5);
+    for (size_t i = 1; i < 5; ++i) assert(stamps[i] - stamps[i - 1] == 960);
+
+    rtc::binary mask(21, std::byte{0});
+    mask[0] = std::byte{'N'};
+    mask[1] = std::byte{'S'};
+    mask[2] = std::byte{'L'};
+    mask[3] = std::byte{'1'};
+    mask[4] = std::byte{1};
+    mask[5] = std::byte{11};
+    mask[11] = std::byte{1};
+    mask[19] = std::byte{1};
+    mask[20] = std::byte{2};
+    events->send(mask);
+    bool mask_ok = false;
+    const auto mask_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (!mask_ok && OfferClock::now() < mask_deadline) {
+      for (const auto& entry : session->takeTrackMasks()) {
+        if (entry.generation == 1 && entry.mask == 2) mask_ok = true;
+      }
+      if (!mask_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(mask_ok);
+
+    session->pushAudioState(7, 0x2b, 0x0102);
+    bool state_ok = false;
+    const auto state_deadline = OfferClock::now() + std::chrono::seconds(10);
+    while (!state_ok && OfferClock::now() < state_deadline) {
+      {
+        std::lock_guard<std::mutex> lock(messages->mutex);
+        for (const auto& message : messages->messages) {
+          if (message.size() == 23 && message[5] == 10 && message[20] == 0x2b &&
+              message[21] == 0x01 && message[22] == 0x02) state_ok = true;
+        }
+      }
+      if (!state_ok) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(state_ok);
+    session->close();
+  }
+#endif
 #ifndef RELAY_RTC
   {
     std::mutex mutex;

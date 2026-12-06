@@ -1,4 +1,5 @@
 #include "rtc.hpp"
+#include "wire.hpp"
 #ifdef RELAY_RTC
 #include <rtc/rtc.hpp>
 #endif
@@ -67,12 +68,17 @@ bool RtcAnswerGate::take(std::string& answer_sdp, std::string& error) const {
 namespace {
 #ifdef RELAY_RTC
 constexpr uint32_t video_ssrc = 0x52454c59;
+constexpr uint32_t audio_ssrc = 0x52454c41;
 constexpr size_t max_queued_rtc_input = 1024;
 constexpr size_t max_queued_rtc_frames = 4;
 constexpr size_t max_queued_rtc_acks = 256;
+constexpr size_t max_queued_rtc_audio = 5;
+constexpr size_t max_queued_rtc_mic = 50;
+constexpr size_t max_queued_rtc_track_masks = 32;
+constexpr size_t max_rtc_mic_frame = 1275 * 3;
 constexpr size_t event_header_size = 20;
 constexpr uint32_t event_magic = 0x4e534c31;
-enum class EventType : uint8_t { frame = 1, ack = 2, cursor = 6, clipboard = 7 };
+enum class EventType : uint8_t { frame = 1, ack = 2, cursor = 6, clipboard = 7, audio_state = 10, track_mask = 11 };
 constexpr auto rtc_disconnect_grace = std::chrono::seconds(4);
 constexpr auto rtc_overrun_idr_interval = std::chrono::seconds(1);
 
@@ -100,15 +106,30 @@ rtc::binary eventMessage(EventType type, uint32_t generation, uint32_t sequence 
   return message;
 }
 
+bool validEventHeader(const rtc::binary& message, EventType type, size_t payload) {
+  return message.size() == event_header_size + payload && readBigEndian(message.data(), 4) == event_magic &&
+         message[4] == std::byte{1} && message[5] == std::byte(type) && readBigEndian(message.data() + 6, 2) == 0 &&
+         readBigEndian(message.data() + 16, 4) == payload;
+}
+
 std::optional<RtcAck> parseAck(const rtc::binary& message) {
   if ((message.size() != event_header_size && message.size() != event_header_size + 4) ||
-      readBigEndian(message.data(), 4) != event_magic || message[4] != std::byte{1} ||
-      message[5] != std::byte(EventType::ack) || readBigEndian(message.data() + 6, 2) != 0 ||
-      readBigEndian(message.data() + 16, 4) != message.size() - event_header_size) return std::nullopt;
+      !validEventHeader(message, EventType::ack, message.size() - event_header_size)) return std::nullopt;
   RtcAck ack{readBigEndian(message.data() + 8, 4), readBigEndian(message.data() + 12, 4),
              message.size() == event_header_size + 4 ? readBigEndian(message.data() + event_header_size, 4) : 0};
   if (!ack.generation || !ack.sequence) return std::nullopt;
   return ack;
+}
+
+std::optional<RtcSession::RtcTrackMask> parseTrackMask(const rtc::binary& message) {
+  if (!validEventHeader(message, EventType::track_mask, 1) || readBigEndian(message.data() + 12, 4) != 0) {
+    return std::nullopt;
+  }
+  const uint32_t generation = readBigEndian(message.data() + 8, 4);
+  const uint8_t mask = std::to_integer<uint8_t>(message[event_header_size]);
+  const uint8_t known = track_video | track_audio | track_release_input;
+  if (!generation || (mask & ~known)) return std::nullopt;
+  return RtcSession::RtcTrackMask{generation, mask};
 }
 
 std::optional<rtc::binary> cursorEvent(uint32_t generation, const CursorImage& cursor) {
@@ -194,6 +215,12 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
   Clock::time_point last_overrun_idr{};
   std::deque<std::array<uint8_t, 16>> input;
   std::deque<RtcAck> ack_queue;
+  std::deque<std::shared_ptr<const AudioFrame>> pending_audio;
+  std::optional<std::pair<uint32_t, AudioStatus>> pending_audio_state;
+  std::deque<RtcTrackMask> track_masks;
+  std::deque<std::vector<uint8_t>> mic_queue;
+  bool audio_negotiated = false;
+  bool mic_negotiated = false;
   struct PendingFrame {
     std::shared_ptr<const EncodedFrame> frame;
     uint32_t generation;
@@ -205,9 +232,13 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
 #ifdef RELAY_RTC
   std::shared_ptr<rtc::PeerConnection> pc;
   std::shared_ptr<rtc::Track> track;
+  std::shared_ptr<rtc::Track> audio_track;
+  std::shared_ptr<rtc::RtpPacketizationConfig> audio_config;
   std::shared_ptr<rtc::DataChannel> channel;
   std::shared_ptr<rtc::DataChannel> events_channel;
   bool events_ready = false;
+  uint32_t audio_offset = 0;
+  std::optional<uint64_t> audio_prev_capture_us;
 #endif
 
   Impl(std::vector<IceServer> servers, bool allow_input, bool allow_clipboard, RtcCallbacks cb)
@@ -227,10 +258,16 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     }
   }
 
+  void clearPendingLocked() {
+    pending_frames.clear();
+    pending_audio.clear();
+    pending_audio_state.reset();
+  }
+
   void fail(const std::string& reason) {
 #ifdef RELAY_RTC
     std::shared_ptr<rtc::DataChannel> dc, events;
-    std::shared_ptr<rtc::Track> tr;
+    std::shared_ptr<rtc::Track> tr, audio;
     std::shared_ptr<rtc::PeerConnection> peer;
 #endif
     {
@@ -238,11 +275,12 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       answer.reject(reason);
       state = RtcState::closed;
       disconnected_at.reset();
-      pending_frames.clear();
+      clearPendingLocked();
 #ifdef RELAY_RTC
       dc = std::move(channel);
       events = std::move(events_channel);
       tr = std::move(track);
+      audio = std::move(audio_track);
       peer = std::move(pc);
 #endif
       cv.notify_all();
@@ -252,6 +290,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     if (dc) dc->close();
     if (events) events->close();
     if (tr) tr->close();
+    if (audio) audio->close();
     if (peer) peer->close();
 #endif
     wake();
@@ -260,7 +299,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
   void close() {
 #ifdef RELAY_RTC
     std::shared_ptr<rtc::DataChannel> dc, events;
-    std::shared_ptr<rtc::Track> tr;
+    std::shared_ptr<rtc::Track> tr, audio;
     std::shared_ptr<rtc::PeerConnection> peer;
 #endif
     {
@@ -270,13 +309,14 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       dc = std::move(channel);
       events = std::move(events_channel);
       tr = std::move(track);
+      audio = std::move(audio_track);
       peer = std::move(pc);
 #endif
       if (state != RtcState::closed) {
         state = RtcState::closing;
         state = RtcState::closed;
         disconnected_at.reset();
-        pending_frames.clear();
+        clearPendingLocked();
         cv.notify_all();
         send_cv.notify_all();
       }
@@ -285,6 +325,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
     if (dc) dc->close();
     if (events) events->close();
     if (tr) tr->close();
+    if (audio) audio->close();
     if (peer) peer->close();
 #endif
     wake();
@@ -301,7 +342,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       awaiting_keyframe = true;
       gathering_complete = false;
       disconnected_at.reset();
-      pending_frames.clear();
+      clearPendingLocked();
     }
     auto self = shared_from_this();
 #ifdef RELAY_RTC
@@ -317,17 +358,30 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
   void sendLoop() {
     while (true) {
       PendingFrame pending{};
+      std::vector<std::shared_ptr<const AudioFrame>> audio;
+      std::optional<std::pair<uint32_t, AudioStatus>> audio_state;
       std::optional<std::pair<uint32_t, CursorImage>> cursor;
       std::optional<uint32_t> clipboard_gen;
       std::shared_ptr<rtc::Track> tr;
+      std::shared_ptr<rtc::Track> audio_tr;
+      std::shared_ptr<rtc::RtpPacketizationConfig> audio_rtp;
       std::shared_ptr<rtc::DataChannel> events;
       {
         std::unique_lock<std::mutex> lock(mutex);
         send_cv.wait(lock, [this] {
           return state == RtcState::closed || state == RtcState::closing || !pending_frames.empty() ||
-              (events_ready && (pending_cursor || pending_clipboard_gen));
+              !pending_audio.empty() ||
+              (events_ready && (pending_cursor || pending_clipboard_gen || pending_audio_state));
         });
         if (state == RtcState::closed || state == RtcState::closing) return;
+        if (!pending_audio.empty()) {
+          audio.assign(pending_audio.begin(), pending_audio.end());
+          pending_audio.clear();
+          if (state == RtcState::connected) {
+            audio_tr = audio_track;
+            audio_rtp = audio_config;
+          }
+        }
         if (!pending_frames.empty()) {
           pending = std::move(pending_frames.front());
           pending_frames.pop_front();
@@ -337,9 +391,25 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           events = events_channel;
           cursor = std::exchange(pending_cursor, std::nullopt);
           clipboard_gen = std::exchange(pending_clipboard_gen, std::nullopt);
+          audio_state = std::exchange(pending_audio_state, std::nullopt);
         }
       }
       try {
+        if (audio_tr && audio_rtp && audio_tr->isOpen()) {
+          const uint64_t now_us = steadyMicros();
+          for (const auto& frame : audio) {
+            if (!frame || frame->opus.empty()) continue;
+            if (audioStale(frame->capture_us, now_us)) continue;
+            if (audio_prev_capture_us) {
+              audio_offset += frame->capture_us > *audio_prev_capture_us
+                  ? uint32_t((frame->capture_us - *audio_prev_capture_us) * audio_sample_rate / 1000000)
+                  : uint32_t(audio_frame_samples);
+            }
+            audio_prev_capture_us = frame->capture_us;
+            audio_tr->sendFrame(reinterpret_cast<const std::byte*>(frame->opus.data()), frame->opus.size(),
+                                rtc::FrameInfo(audio_rtp->startTimestamp + audio_offset));
+          }
+        }
         if (pending.frame && tr && tr->isOpen()) {
           const auto& frame = *pending.frame;
           tr->sendFrame(reinterpret_cast<const std::byte*>(frame.annex_b.data()), frame.annex_b.size(),
@@ -351,6 +421,12 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       }
       if (!events || !events->isOpen()) continue;
       try {
+        if (audio_state) {
+          auto message = eventMessage(EventType::audio_state, audio_state->first, 0, 3);
+          message[event_header_size] = std::byte(audio_state->second.flags);
+          writeBigEndian(message.data() + event_header_size + 1, audio_state->second.revision, 2);
+          events->send(std::move(message));
+        }
         if (cursor) {
           if (auto message = cursorEvent(cursor->first, cursor->second)) events->send(std::move(*message));
         }
@@ -372,12 +448,18 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       const auto* bytes = std::get_if<rtc::binary>(&message);
       if (!self || !bytes) return;
       const auto ack = parseAck(*bytes);
-      if (!ack) return;
+      const auto mask = ack ? std::nullopt : parseTrackMask(*bytes);
+      if (!ack && !mask) return;
       {
         std::lock_guard<std::mutex> lock(self->mutex);
         if (self->state == RtcState::closed || self->state == RtcState::closing) return;
-        if (self->ack_queue.size() >= max_queued_rtc_acks) self->ack_queue.pop_front();
-        self->ack_queue.push_back(*ack);
+        if (ack) {
+          if (self->ack_queue.size() >= max_queued_rtc_acks) self->ack_queue.pop_front();
+          self->ack_queue.push_back(*ack);
+        } else {
+          if (self->track_masks.size() >= max_queued_rtc_track_masks) self->track_masks.pop_front();
+          self->track_masks.push_back(*mask);
+        }
       }
       self->wake();
     });
@@ -433,6 +515,39 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
       const std::string answer_plid = !choice.plid.empty() ? choice.plid
                                     : (!preferred_plid.empty() ? preferred_plid : std::string("42e01f"));
 
+      std::string audio_mid;
+      int audio_pt = -1;
+      rtc::Description::Direction audio_offer = rtc::Description::Direction::Unknown;
+      for (int i = 0; i < offer.mediaCount() && audio_pt < 0; ++i) {
+        const auto entry = offer.media(i);
+        if (!std::holds_alternative<rtc::Description::Media*>(entry)) continue;
+        const auto* media = std::get<rtc::Description::Media*>(entry);
+        if (!media || media->type() != "audio") continue;
+        for (const int pt : media->payloadTypes()) {
+          const auto* map = media->rtpMap(pt);
+          if (!map || lowercase(map->format) != "opus" || map->clockRate != int(audio_sample_rate)) continue;
+          audio_mid = media->mid();
+          audio_pt = pt;
+          audio_offer = media->direction();
+          break;
+        }
+      }
+      rtc::Description::Direction audio_answer = rtc::Description::Direction::Unknown;
+      if (audio_pt >= 0) {
+        if (audio_offer == rtc::Description::Direction::SendRecv) {
+          audio_answer = can_send_input ? rtc::Description::Direction::SendRecv
+                                        : rtc::Description::Direction::SendOnly;
+        } else if (audio_offer == rtc::Description::Direction::RecvOnly) {
+          audio_answer = rtc::Description::Direction::SendOnly;
+        } else if (audio_offer == rtc::Description::Direction::SendOnly && can_send_input) {
+          audio_answer = rtc::Description::Direction::RecvOnly;
+        }
+      }
+      const bool send_audio =
+          audio_answer == rtc::Description::Direction::SendOnly || audio_answer == rtc::Description::Direction::SendRecv;
+      const bool receive_audio =
+          audio_answer == rtc::Description::Direction::RecvOnly || audio_answer == rtc::Description::Direction::SendRecv;
+
       rtc::Configuration config;
       config.disableAutoNegotiation = false;
       for (const auto& server : ice_servers) {
@@ -478,6 +593,44 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           self->wake();
         }
       });
+
+      std::shared_ptr<rtc::Track> audio_tr;
+      std::shared_ptr<rtc::RtpPacketizationConfig> audio_rtp;
+      if (audio_answer != rtc::Description::Direction::Unknown) {
+        rtc::Description::Audio audio(audio_mid, audio_answer);
+        audio.addOpusCodec(audio_pt, std::string("minptime=10;stereo=1;sprop-stereo=1"));
+        if (send_audio) audio.addSSRC(audio_ssrc, "relay", "relay-audio", "relay-audio");
+        audio_tr = peer->addTrack(audio);
+        std::vector<std::shared_ptr<rtc::MediaHandler>> handlers;
+        if (send_audio) {
+          audio_rtp = std::make_shared<rtc::RtpPacketizationConfig>(
+              audio_ssrc, "relay", uint8_t(audio_pt), rtc::OpusRtpPacketizer::DefaultClockRate);
+          handlers.push_back(std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp));
+          handlers.push_back(std::make_shared<rtc::RtcpSrReporter>(audio_rtp));
+        }
+        if (receive_audio) {
+          handlers.push_back(std::make_shared<rtc::OpusRtpDepacketizer>());
+          handlers.push_back(std::make_shared<rtc::RtcpReceivingSession>());
+        }
+        for (size_t i = 1; i < handlers.size(); ++i) handlers[i - 1]->addToChain(handlers[i]);
+        audio_tr->setMediaHandler(handlers.front());
+        if (receive_audio) {
+          audio_tr->onFrame([weak, audio_pt = uint8_t(audio_pt)](rtc::binary data, rtc::FrameInfo info) {
+            auto self = weak.lock();
+            if (!self || info.payloadType != audio_pt) return;
+            if (data.empty() || data.size() > max_rtc_mic_frame) return;
+            std::vector<uint8_t> payload(data.size());
+            std::memcpy(payload.data(), data.data(), data.size());
+            {
+              std::lock_guard<std::mutex> lock(self->mutex);
+              if (self->state == RtcState::closed || self->state == RtcState::closing) return;
+              if (self->mic_queue.size() >= max_queued_rtc_mic) self->mic_queue.pop_front();
+              self->mic_queue.push_back(std::move(payload));
+            }
+            self->wake();
+          });
+        }
+      }
 
       peer->onDataChannel([weak](std::shared_ptr<rtc::DataChannel> dc) {
         auto self = weak.lock();
@@ -528,7 +681,7 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
             self->answer.reject("rtc_failed");
             self->state = RtcState::closed;
             self->disconnected_at.reset();
-            self->pending_frames.clear();
+            self->clearPendingLocked();
             self->cv.notify_all();
             self->send_cv.notify_all();
             should_wake = true;
@@ -564,6 +717,8 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
         }
         pc = peer;
         track = tr;
+        audio_track = audio_tr;
+        audio_config = audio_rtp;
       }
 
       peer->setRemoteDescription(offer);
@@ -592,6 +747,8 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
           return;
         }
         answer.resolve(std::string(*local));
+        audio_negotiated = send_audio;
+        mic_negotiated = receive_audio;
         if (state == RtcState::gathering) state = RtcState::connecting;
       }
       wake();
@@ -670,6 +827,52 @@ struct RtcSession::Impl : public std::enable_shared_from_this<Impl> {
 #endif
   }
 
+  void pushAudio(const std::shared_ptr<const AudioFrame>& frame) {
+#ifdef RELAY_RTC
+    if (!frame || frame->opus.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (state != RtcState::connected || !audio_track || !audio_config) return;
+    if (pending_audio.size() >= max_queued_rtc_audio) pending_audio.pop_front();
+    pending_audio.push_back(frame);
+    send_cv.notify_one();
+#else
+    (void)frame;
+#endif
+  }
+
+  void pushAudioState(uint32_t generation, uint8_t flags, uint16_t revision) {
+#ifdef RELAY_RTC
+    std::lock_guard<std::mutex> lock(mutex);
+    if (state == RtcState::closed || state == RtcState::closing) return;
+    pending_audio_state.emplace(generation, AudioStatus{flags, revision});
+    send_cv.notify_one();
+#else
+    (void)generation;
+    (void)flags;
+    (void)revision;
+#endif
+  }
+
+  std::deque<RtcTrackMask> takeTrackMasks() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::exchange(track_masks, {});
+  }
+
+  std::deque<std::vector<uint8_t>> takeMic() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::exchange(mic_queue, {});
+  }
+
+  bool audioNegotiated() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return audio_negotiated;
+  }
+
+  bool micNegotiated() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return mic_negotiated;
+  }
+
   std::deque<RtcAck> takeAcks() {
     std::lock_guard<std::mutex> lock(mutex);
     return std::exchange(ack_queue, {});
@@ -721,6 +924,14 @@ void RtcSession::pushCursor(uint32_t generation, const CursorImage& cursor) { im
 void RtcSession::pushClipboardNotice(uint32_t generation) { impl_->pushClipboardNotice(generation); }
 std::deque<RtcAck> RtcSession::takeAcks() { return impl_->takeAcks(); }
 std::deque<std::array<uint8_t, 16>> RtcSession::takeInput() { return impl_->takeInput(); }
+void RtcSession::pushAudio(const std::shared_ptr<const AudioFrame>& frame) { impl_->pushAudio(frame); }
+void RtcSession::pushAudioState(uint32_t generation, uint8_t flags, uint16_t revision) {
+  impl_->pushAudioState(generation, flags, revision);
+}
+std::deque<RtcSession::RtcTrackMask> RtcSession::takeTrackMasks() { return impl_->takeTrackMasks(); }
+std::deque<std::vector<uint8_t>> RtcSession::takeMic() { return impl_->takeMic(); }
+bool RtcSession::audioNegotiated() const { return impl_->audioNegotiated(); }
+bool RtcSession::micNegotiated() const { return impl_->micNegotiated(); }
 void RtcSession::close() { impl_->close(); }
 RtcState RtcSession::state() const { std::lock_guard<std::mutex> lock(impl_->mutex); return impl_->state; }
 bool RtcSession::canSendInput() const { return impl_->can_send_input && !impl_->isClosed(); }

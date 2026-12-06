@@ -1,5 +1,4 @@
-#include "server/stream-hub.hpp"
-#include "core/wait.hpp"
+#include "hub-fixtures.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +10,11 @@
 #include <vector>
 
 namespace {
+using hub_test::FakeSource;
+using hub_test::FakeSourceState;
+using hub_test::nowUs;
+using hub_test::waitPacket;
+
 using namespace std::chrono_literals;
 
 void require(bool condition, const char* message) {
@@ -20,59 +24,6 @@ void require(bool condition, const char* message) {
   }
 }
 
-struct FakeSourceState {
-  relay::Wake wake;
-  std::atomic<unsigned> captures{0};
-  std::atomic<uint8_t> shade{64};
-  void damage() { wake.signal(); }
-};
-
-class FakeSource final : public relay::CaptureSource {
- public:
-  explicit FakeSource(std::shared_ptr<FakeSourceState> s) : s_(std::move(s)), pixels_(640 * 360 * 4) {}
-  relay::WaitHandle fd() const override { return s_->wake.handle(); }
-  std::pair<int, int> dimensions() const override { return {640, 360}; }
-  bool drainDamage() override { return s_->wake.consume(); }
-  relay::PixelFormat pixelFormat() const override { return relay::PixelFormat::BGRA; }
-  bool cursorSupported() const override { return true; }
-  std::optional<relay::CursorImage> cursor(bool force) override {
-    if (!force) return std::nullopt;
-    return relay::CursorImage{1, 1, 0, 0, {0x12, 0x34, 0x56, 0xff}};
-  }
-  relay::FrameView capture() override {
-    ++s_->captures;
-    const uint8_t v = s_->shade.load();
-    for (size_t i = 0; i < pixels_.size(); i += 4) {
-      pixels_[i] = v; pixels_[i + 1] = uint8_t(v + 30); pixels_[i + 2] = uint8_t(255 - v); pixels_[i + 3] = 255;
-    }
-    return {pixels_.data(), 640 * 4, 640, 360, relay::PixelFormat::BGRA};
-  }
- private:
-  std::shared_ptr<FakeSourceState> s_;
-  std::vector<uint8_t> pixels_;
-};
-
-uint64_t nowUs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-bool waitPacket(relay::StreamHub& hub, const std::shared_ptr<relay::StreamHub::Subscriber>& sub,
-                relay::ViewerPacket& out, std::chrono::milliseconds timeout = 3000ms) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    std::optional<relay::ViewerPacket> pkt;
-    std::optional<relay::CursorImage> cur;
-    bool failed = false, more = false;
-    if (hub.popOutbound(sub, pkt, cur, failed, more) && pkt) {
-      out = std::move(*pkt);
-      return true;
-    }
-    require(!failed, "subscriber unexpectedly failed while waiting for packet");
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
 }  // namespace
 
 int main() {
@@ -136,6 +87,7 @@ int main() {
         require(hub.state() == HubState::streaming, "rtc clipboard callback could not inspect hub state");
         rtc_clipboard_gen = generation;
       },
+      {},
   });
   require(rtc && hub.subscriberCount() == 3, "rtc attach failed");
   hub.notifyClipboard();
@@ -263,6 +215,189 @@ int main() {
     require(!hub.timedOut(aged, later), "established subscriber entering awaiting_idr timed out immediately");
     require(hub.timedOut(aged, later + FlowControl::timeout_us), "awaiting_idr recovery deadline was not enforced");
     hub.detach(aged->id);
+  }
+
+  {
+    auto audio_src = std::make_shared<FakeSourceState>();
+    StreamHub audio_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                        [audio_src] { return std::make_unique<FakeSource>(audio_src); }, [] {});
+    std::string audio_err;
+    require(audio_hub.start(audio_err), "audio-only hub start failed");
+    auto audio_only = audio_hub.attach(SubscriberRole::watch, 20, false, {}, {false, AudioFormat::pcm});
+    require(audio_only != nullptr, "audio-only attach failed");
+    require(audio_hub.viewerState(audio_only) == ViewerState::suspended, "audio-only attach must start suspended");
+    require(audio_hub.state() == HubState::idle, "audio-only attach must leave video idle");
+    audio_src->shade = 200;
+    audio_src->damage();
+    std::this_thread::sleep_for(200ms);
+    require(audio_src->captures == 0, "audio-only attach captured video");
+    std::optional<ViewerPacket> audio_packet;
+    std::optional<CursorImage> audio_cursor;
+    bool audio_failed = true, audio_more = false;
+    require(!audio_hub.popOutbound(audio_only, audio_packet, audio_cursor, audio_failed, audio_more),
+            "suspended audio-only subscriber returned a packet");
+    require(!audio_failed, "suspended audio-only subscriber reported failure");
+    audio_hub.stop();
+  }
+
+  {
+    auto suspend_src = std::make_shared<FakeSourceState>();
+    StreamHub suspend_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                          [suspend_src] { return std::make_unique<FakeSource>(suspend_src); }, [] {});
+    std::string suspend_err;
+    require(suspend_hub.start(suspend_err), "suspend hub start failed");
+    auto suspend_ctrl = suspend_hub.attach(SubscriberRole::controller, 50, true);
+    ViewerPacket sus1;
+    require(waitPacket(suspend_hub, suspend_ctrl, sus1), "suspend controller did not receive initial IDR");
+    require(suspend_hub.markSent(suspend_ctrl, sus1.sequence, nowUs()), "markSent suspend controller failed");
+    require(suspend_hub.acknowledge(suspend_ctrl, 50, sus1.sequence, nowUs(), 0), "ack suspend controller failed");
+    suspend_hub.suspendVideo(suspend_ctrl);
+    require(suspend_hub.viewerState(suspend_ctrl) == ViewerState::suspended, "suspendVideo did not suspend");
+    require(suspend_hub.state() == HubState::idle, "suspendVideo did not stop video");
+    std::this_thread::sleep_for(50ms);
+    const unsigned suspend_captures = suspend_src->captures;
+    suspend_src->shade = 100;
+    suspend_src->damage();
+    std::this_thread::sleep_for(200ms);
+    require(suspend_src->captures == suspend_captures, "suspended subscriber kept video capturing");
+    std::optional<ViewerPacket> sus_packet;
+    std::optional<CursorImage> sus_cursor;
+    bool sus_failed = true, sus_more = false;
+    require(!suspend_hub.popOutbound(suspend_ctrl, sus_packet, sus_cursor, sus_failed, sus_more),
+            "suspended subscriber returned a packet");
+    require(!sus_failed, "suspended subscriber reported failure");
+    require(!suspend_hub.acknowledge(suspend_ctrl, 50, sus1.sequence, nowUs(), 0),
+            "suspended subscriber accepted an ACK");
+    suspend_hub.detach(suspend_ctrl->id);
+    suspend_hub.stop();
+  }
+
+  {
+    auto resume_src = std::make_shared<FakeSourceState>();
+    StreamHub resume_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                         [resume_src] { return std::make_unique<FakeSource>(resume_src); }, [] {});
+    std::string resume_err;
+    require(resume_hub.start(resume_err), "resume hub start failed");
+    auto resume_ctrl = resume_hub.attach(SubscriberRole::controller, 51, true);
+    ViewerPacket res1;
+    require(waitPacket(resume_hub, resume_ctrl, res1), "resume controller did not receive initial IDR");
+    require(resume_hub.markSent(resume_ctrl, res1.sequence, nowUs()), "markSent resume controller failed");
+    require(resume_hub.acknowledge(resume_ctrl, 51, res1.sequence, nowUs(), 0), "ack resume controller failed");
+    resume_hub.suspendVideo(resume_ctrl);
+    require(resume_hub.viewerState(resume_ctrl) == ViewerState::suspended, "resume setup did not suspend");
+    require(resume_hub.state() == HubState::idle, "resume setup did not stop video");
+    resume_hub.resumeVideo(resume_ctrl);
+    require(resume_hub.viewerState(resume_ctrl) == ViewerState::awaiting_idr, "resumeVideo did not await an IDR");
+    require(resume_hub.state() == HubState::streaming, "resumeVideo did not restart video");
+    ViewerPacket res2;
+    require(waitPacket(resume_hub, resume_ctrl, res2), "resumed controller did not receive a frame");
+    require(res2.frame && res2.frame->keyframe, "resumed stream must start with a keyframe");
+    require(res2.sequence == res1.sequence + 1, "resumed stream must continue the wire sequence");
+    resume_hub.detach(resume_ctrl->id);
+    resume_hub.stop();
+  }
+
+  {
+    auto pair_src = std::make_shared<FakeSourceState>();
+    StreamHub pair_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                       [pair_src] { return std::make_unique<FakeSource>(pair_src); }, [] {});
+    std::string pair_err;
+    require(pair_hub.start(pair_err), "pair hub start failed");
+    auto pair_keep = pair_hub.attach(SubscriberRole::watch, 60, false);
+    auto pair_pause = pair_hub.attach(SubscriberRole::watch, 61, false);
+    ViewerPacket pk1, pp1;
+    require(waitPacket(pair_hub, pair_keep, pk1), "pair keep did not receive initial IDR");
+    require(waitPacket(pair_hub, pair_pause, pp1), "pair pause did not receive initial IDR");
+    require(pair_hub.markSent(pair_keep, pk1.sequence, nowUs()), "markSent pair keep failed");
+    require(pair_hub.markSent(pair_pause, pp1.sequence, nowUs()), "markSent pair pause failed");
+    require(pair_hub.acknowledge(pair_keep, 60, pk1.sequence, nowUs(), 0), "ack pair keep failed");
+    require(pair_hub.acknowledge(pair_pause, 61, pp1.sequence, nowUs(), 0), "ack pair pause failed");
+    pair_hub.suspendVideo(pair_pause);
+    require(pair_hub.viewerState(pair_pause) == ViewerState::suspended, "pair pause did not suspend");
+    require(pair_hub.state() == HubState::streaming, "suspending one of two video subscribers stopped video");
+    pair_src->shade = 150;
+    pair_src->damage();
+    ViewerPacket pk2;
+    require(waitPacket(pair_hub, pair_keep, pk2), "active subscriber stalled after peer suspension");
+    require(pk2.sequence > pk1.sequence, "active subscriber sequence did not advance");
+    std::optional<ViewerPacket> pair_packet;
+    std::optional<CursorImage> pair_cursor;
+    bool pair_failed = true, pair_more = false;
+    require(!pair_hub.popOutbound(pair_pause, pair_packet, pair_cursor, pair_failed, pair_more),
+            "suspended peer received a frame while the other streamed");
+    pair_hub.detach(pair_pause->id);
+    require(pair_hub.state() == HubState::streaming, "detaching a suspended subscriber stopped video");
+    require(pair_hub.subscriberCount() == 1, "detaching a suspended subscriber lost the active one");
+    pair_src->shade = 90;
+    pair_src->damage();
+    ViewerPacket pk3;
+    require(waitPacket(pair_hub, pair_keep, pk3), "active subscriber stalled after suspended peer detach");
+    pair_hub.detach(pair_keep->id);
+    require(pair_hub.state() == HubState::idle, "pair hub did not return to idle");
+    pair_hub.stop();
+  }
+
+  {
+    auto skip_src = std::make_shared<FakeSourceState>();
+    StreamHub skip_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                       [skip_src] { return std::make_unique<FakeSource>(skip_src); }, [] {});
+    std::string skip_err;
+    require(skip_hub.start(skip_err), "skip hub start failed");
+    auto skip_ctrl = skip_hub.attach(SubscriberRole::controller, 70, false);
+    ViewerPacket sk1;
+    require(waitPacket(skip_hub, skip_ctrl, sk1), "skip controller did not receive initial IDR");
+    require(skip_hub.markSent(skip_ctrl, sk1.sequence, nowUs()), "markSent skip controller failed");
+    require(skip_hub.acknowledge(skip_ctrl, 70, sk1.sequence, nowUs(), 0), "ack skip controller failed");
+    auto skip_watch = skip_hub.attach(SubscriberRole::watch, 71, false);
+    ViewerPacket sw1;
+    require(waitPacket(skip_hub, skip_watch, sw1), "skip watch did not receive initial IDR");
+    require(sw1.frame && sw1.frame->keyframe, "skip watch initial frame must be IDR");
+    require(skip_hub.markSent(skip_watch, sw1.sequence, nowUs()), "markSent skip watch failed");
+    require(skip_hub.acknowledge(skip_watch, 71, sw1.sequence, nowUs(), 0), "ack skip watch failed");
+    skip_hub.suspendVideo(skip_ctrl);
+    require(skip_hub.viewerState(skip_ctrl) == ViewerState::suspended, "skip controller did not suspend");
+    require(skip_hub.state() == HubState::streaming, "suspended controller stopped video for the watch");
+    skip_src->shade = 130;
+    skip_src->damage();
+    ViewerPacket sw2;
+    require(waitPacket(skip_hub, skip_watch, sw2), "watch stalled while a suspended controller held the driver");
+    require(sw2.sequence > sw1.sequence, "watch sequence did not advance past the suspended controller");
+    require(!skip_hub.acknowledge(skip_ctrl, 70, sk1.sequence, nowUs(), 0), "suspended controller ACKed a frame");
+    skip_hub.detach(skip_ctrl->id);
+    require(skip_hub.state() == HubState::streaming, "detaching the suspended controller stopped video");
+    skip_hub.detach(skip_watch->id);
+    require(skip_hub.state() == HubState::idle, "skip hub did not return to idle");
+    skip_hub.stop();
+  }
+
+  {
+    auto mixed_src = std::make_shared<FakeSourceState>();
+    StreamHub mixed_hub(CaptureSettings{60, 1000000, 8000000, 40000000, "auto"},
+                        [mixed_src] { return std::make_unique<FakeSource>(mixed_src); }, [] {});
+    std::string mixed_err;
+    require(mixed_hub.start(mixed_err), "mixed hub start failed");
+    auto mixed_ctrl = mixed_hub.attach(SubscriberRole::controller, 80, false);
+    ViewerPacket mx1;
+    require(waitPacket(mixed_hub, mixed_ctrl, mx1), "mixed controller did not receive initial IDR");
+    require(mixed_hub.markSent(mixed_ctrl, mx1.sequence, nowUs()), "markSent mixed controller failed");
+    require(mixed_hub.acknowledge(mixed_ctrl, 80, mx1.sequence, nowUs(), 0), "ack mixed controller failed");
+    auto mixed_audio = mixed_hub.attach(SubscriberRole::watch, 81, false, {}, {false, AudioFormat::pcm});
+    require(mixed_audio != nullptr && mixed_hub.viewerState(mixed_audio) == ViewerState::suspended,
+            "mixed audio-only subscribe failed");
+    require(mixed_hub.state() == HubState::streaming, "mixed hub stopped video with a video controller attached");
+    mixed_hub.detach(mixed_ctrl->id);
+    require(mixed_hub.state() == HubState::idle, "detaching the last video subscriber must stop video");
+    require(mixed_hub.subscriberCount() == 1, "detaching the controller lost the suspended subscriber");
+    std::this_thread::sleep_for(50ms);
+    const unsigned mixed_captures = mixed_src->captures;
+    mixed_src->shade = 170;
+    mixed_src->damage();
+    std::this_thread::sleep_for(200ms);
+    require(mixed_src->captures == mixed_captures, "video kept capturing with only suspended subscribers left");
+    mixed_hub.detach(mixed_audio->id);
+    require(mixed_hub.state() == HubState::idle && mixed_hub.subscriberCount() == 0,
+            "mixed hub did not stay idle after the suspended subscriber left");
+    mixed_hub.stop();
   }
 
   hub.stop();

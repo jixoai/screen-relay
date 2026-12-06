@@ -10,12 +10,17 @@ BACKENDS ?= x11
 HAS_WAYLAND = $(filter wayland,$(BACKENDS))
 HAS_MACOS = $(filter macos,$(BACKENDS))
 AVAILABLE_BACKENDS = x11 wayland windows macos
-BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst
+RELAY_AUDIO ?= 1
+AUDIO_ENABLED := $(if $(filter 0,$(RELAY_AUDIO)),,1)
+AUDIO_PKGS_linux = $(if $(AUDIO_ENABLED),libpulse)
+AUDIO_SRCS = src/engine/backends/linux/audio.cpp src/engine/backends/windows/audio.cpp src/engine/backends/windows/mix-converter.cpp
+BACKEND_PKGS_x11 = x11 xext xdamage xfixes xtst $(AUDIO_PKGS_linux)
 BACKEND_DIR_x11 = linux/x11
-BACKEND_PKGS_wayland = wayland-client xkbcommon
+BACKEND_PKGS_wayland = wayland-client xkbcommon $(AUDIO_PKGS_linux)
 BACKEND_DIR_wayland = linux/wayland
 BACKEND_DIR_windows = windows
-BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt
+BACKEND_PKGS_windows = $(if $(AUDIO_ENABLED),libswresample libavutil)
+BACKEND_LIBS_windows = -ld3d11 -ldxgi -lbcrypt $(if $(AUDIO_ENABLED),-lole32 -lmmdevapi -lavrt)
 BACKEND_FLAGS_windows = -DNOMINMAX -D_WIN32_WINNT=0x0A00
 BACKEND_DIR_macos = macos
 BACKEND_FLAGS_macos = -mmacosx-version-min=12.3 -Werror=unguarded-availability-new
@@ -35,6 +40,10 @@ ifeq ($(HWENC),1)
 CODEC_PKGS += libavcodec libavutil
 CODEC_CPPFLAGS += -DRELAY_HWENC
 endif
+ifeq ($(AUDIO_ENABLED),1)
+CODEC_PKGS += opus
+CODEC_CPPFLAGS += -DRELAY_AUDIO
+endif
 PKGS = $(sort $(BACKEND_PKGS) $(CODEC_PKGS) $(PLATFORM_PKGS) libwebsockets zlib)
 CPPFLAGS += -Isrc/engine $(BACKEND_CPPFLAGS) $(CODEC_CPPFLAGS) $(shell pkg-config --cflags $(PKGS))
 CXXFLAGS ?= -O2
@@ -53,13 +62,13 @@ CORE_SRCS = $(wildcard src/engine/core/*.cpp)
 ENCODER_PLATFORM_SRCS = $(if $(HAS_MACOS),src/engine/backends/macos/vt_encoder.mm)
 ENCODER_PLATFORM_FLAGS = $(if $(HAS_MACOS),$(BACKEND_FLAGS_macos) -fobjc-arc) $(if $(filter windows,$(BACKENDS)),$(BACKEND_FLAGS_windows))
 ENCODER_PLATFORM_LIBS = $(if $(HAS_MACOS),-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation)
-BACKEND_SRCS = $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm))
+BACKEND_SRCS = $(filter-out $(if $(AUDIO_ENABLED),,$(AUDIO_SRCS)),$(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.cpp src/engine/backends/$(dir)/*.mm)) $(if $(filter x11 wayland,$(BACKENDS)),src/engine/backends/linux/audio.cpp))
 BACKEND_OBJCXXFLAGS = $(if $(filter %.mm,$(BACKEND_SRCS)),-fobjc-arc)
 ENGINE_SRCS = $(CORE_SRCS) $(wildcard src/engine/server/*.cpp) $(BACKEND_SRCS)
 HEADERS = $(wildcard src/engine/*/*.hpp src/engine/backends/linux/*.hpp) $(foreach dir,$(BACKEND_DIRS),$(wildcard src/engine/backends/$(dir)/*.hpp))
 
 WAYLAND_PROTOCOLS = wlr-data-control-unstable-v1 wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1
-.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-encoder-state test-stream-hub test-backend test-server test-keymap test-macos-keys clean FORCE
+.PHONY: all deps install test test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server test-keymap test-macos-keys clean FORCE
 all: relay-engine
 
 ifeq ($(HAS_WAYLAND),wayland)
@@ -96,7 +105,7 @@ install: relay-engine
 	install -m 0644 dist/viewer/index.html dist/viewer/viewer.js "$(DESTDIR)$(PREFIX)/lib/relay/viewer/"
 	ln -sfn ../lib/relay/relay-engine "$(DESTDIR)$(PREFIX)/bin/relay-engine"
 
-BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0)
+BUILD_OPTIONS = $(strip $(BACKENDS)) HWENC=$(if $(filter 1,$(HWENC)),1,0) RTC=$(if $(filter 1,$(RTC)),1,0) AUDIO=$(if $(AUDIO_ENABLED),1,0)
 
 build/options: FORCE
 	mkdir -p build
@@ -163,16 +172,27 @@ build/encoder-state-test: tests/unit/encoder-state-test.cpp $(CORE_SRCS) $(ENCOD
 test-encoder-state: build/encoder-state-test
 	./build/encoder-state-test
 
-build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
+build/stream-hub-test: tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/stream-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
 
 test-stream-hub: build/stream-hub-test
 	./build/stream-hub-test
 
-build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) build/options
+build/audio-hub-test: tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp src/engine/server/stream-hub.hpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(wildcard src/engine/core/*.hpp) tests/unit/hub-fixtures.hpp build/options
 	mkdir -p build
-	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale) $(ENCODER_PLATFORM_LIBS)
+	$(CXX) -Isrc/engine -Itests/unit $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/audio-hub-test.cpp src/engine/server/stream-hub.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS)) $(ENCODER_PLATFORM_LIBS)
+
+test-audio-hub: build/audio-hub-test
+	./build/audio-hub-test
+
+AUDIO_TEST_SRCS = $(if $(AUDIO_ENABLED),src/engine/backends/windows/mix-converter.cpp)
+AUDIO_TEST_HEADERS = src/engine/backends/linux/audio.hpp src/engine/backends/macos/audio-sink.hpp $(AUDIO_TEST_SRCS:.cpp=.hpp)
+AUDIO_TEST_PKGS = $(if $(AUDIO_ENABLED),libswresample)
+
+build/backend-source-test: tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) $(AUDIO_TEST_HEADERS) $(wildcard src/engine/core/*.hpp) build/options
+	mkdir -p build
+	$(CXX) -Isrc/engine $(CODEC_CPPFLAGS) $(ENCODER_PLATFORM_FLAGS) $(CXXFLAGS) tests/unit/backend-source-test.cpp $(CORE_SRCS) $(ENCODER_PLATFORM_SRCS) $(AUDIO_TEST_SRCS) -o $@ $(shell pkg-config --cflags --libs $(CODEC_PKGS) libavcodec libavutil libswscale $(AUDIO_TEST_PKGS)) $(ENCODER_PLATFORM_LIBS)
 
 test-backend: build/backend-source-test
 	./build/backend-source-test
@@ -205,7 +225,7 @@ build/macos-keys-test: tests/unit/macos-keys-test.cpp src/engine/backends/macos/
 test-macos-keys: build/macos-keys-test
 	./build/macos-keys-test
 
-test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-encoder-state test-stream-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
+test: test-color test-flow test-capture-bucket test-cpu-budget test-surface-budget test-png-fit test-input test-encoder-state test-stream-hub test-audio-hub test-backend test-server $(if $(HAS_WAYLAND),test-keymap) $(if $(filter macos,$(BACKENDS)),test-macos-keys)
 
 clean:
 	rm -rf build relay-engine
