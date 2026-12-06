@@ -71,8 +71,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake ninja-build \
             libssl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev \
-            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libx264-dev libwebsockets-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+      - name: Install audio build dependencies
+        run: sudo apt-get install -y --no-install-recommends libpulse-dev libswresample-dev pulseaudio
       - name: Cache libdatachannel
         id: cache-libdatachannel
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
