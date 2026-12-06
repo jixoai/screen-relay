@@ -2278,6 +2278,7 @@ function replaceAccess(value: string, next: Access) {
   takeRequested = false;
   reconnectMode = 'automatic';
   retry = 0;
+  dispatchAudio({ type: 'session-reset' });
   applyControl();
   connect();
 }

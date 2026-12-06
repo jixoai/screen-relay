@@ -35,7 +35,7 @@ export type MicState =
   | { state: 'failed'; reason: string };
 export type VideoState = { state: 'active' } | { state: 'suspended'; input: 'released' | 'kept' } | { state: 'resuming' };
 export type AudioModel = {
-  codec: Codec; page: Page; input: InputRole; link: Link; permission: Permission; autoplay: Autoplay;
+  codec: Codec; page: Page; input: InputRole; link: Link; permission: Permission; micAuthorized: boolean; autoplay: Autoplay;
   host: HostAudio | null; settings: AudioSettings; out: AudioOutState; mic: MicState; video: VideoState; nextRequestId: number;
 };
 export type TrackMask = { video: boolean; audio: boolean; releaseInput: boolean };
@@ -61,6 +61,7 @@ export type AudioEvent =
   | { type: 'mic-mute' } | { type: 'mic-unmute' } | { type: 'mic-block' } | { type: 'mic-unblock' }
   | { type: 'mic-grace-expired'; requestId: number }
   | { type: 'mic-ended'; requestId: number }
+  | { type: 'session-reset' }
   | { type: 'hidden' } | { type: 'visible' } | { type: 'video-resumed' };
 export type AudioEffect =
   | { type: 'open-mic'; requestId: number; constraints: MicConstraints }
@@ -89,7 +90,7 @@ const BASE_SETTINGS: AudioSettings = {
 /** Builds the starting model and settles it once without emitting effects. */
 export function initialAudio(init: { codec: Codec; page: Page; input: InputRole; permission?: Permission; settings?: Partial<AudioSettings> }): AudioModel {
   const model: AudioModel = {
-    codec: init.codec, page: init.page, input: init.input, link: 'none', permission: init.permission ?? 'prompt', autoplay: 'unknown',
+    codec: init.codec, page: init.page, input: init.input, link: 'none', permission: init.permission ?? 'prompt', micAuthorized: false, autoplay: 'unknown',
     host: null, settings: { ...BASE_SETTINGS, ...init.settings }, out: { state: 'unavailable', reason: 'connecting' },
     mic: { state: 'unavailable', reason: 'connecting' }, video: { state: 'active' }, nextRequestId: 1,
   };
@@ -246,13 +247,15 @@ function stepMic(model: AudioModel, mic: MicState, allocate: () => number, effec
   if (mic.state === 'unavailable') return { state: 'idle' };
   if (mic.state === 'idle') {
     if (!wanted(model)) return mic;
-    if (model.permission === 'granted') return openMic(model, allocate(), effects);
-    return model.permission === 'denied' ? { state: 'blocked', by: 'permission' } : { state: 'permission-needed' };
+    if (model.permission === 'denied') return { state: 'blocked', by: 'permission' };
+    if (model.micAuthorized && model.permission === 'granted') return openMic(model, allocate(), effects);
+    return { state: 'permission-needed' };
   }
   if (mic.state === 'permission-needed') {
     if (!wanted(model)) return { state: 'idle' };
-    if (model.permission === 'granted') return openMic(model, allocate(), effects);
-    return model.permission === 'denied' ? { state: 'blocked', by: 'permission' } : mic;
+    if (model.permission === 'denied') return { state: 'blocked', by: 'permission' };
+    if (model.micAuthorized && model.permission === 'granted') return openMic(model, allocate(), effects);
+    return mic;
   }
   if (mic.state === 'opening') return wanted(model) ? mic : { state: 'idle' };
   if (isOpen(mic)) {
@@ -328,7 +331,14 @@ function applyEvent(model: AudioModel, event: AudioEvent, effects: AudioEffect[]
       return requestMic({ ...model, settings }, effects);
     }
     case 'mic-allow':
-      return model.mic.state === 'permission-needed' ? requestMic(model, effects) : model;
+      return model.mic.state === 'permission-needed' ? requestMic({ ...model, micAuthorized: true }, effects) : model;
+    case 'session-reset': {
+      stopIfOpen(model.mic, effects);
+      return {
+        ...model, link: 'none', host: null, micAuthorized: false,
+        mic: { state: 'unavailable', reason: 'connecting' }, video: { state: 'active' },
+      };
+    }
     case 'mic-retry':
       return model.mic.state === 'failed' ? { ...model, mic: { state: 'idle' } } : model;
     case 'mic-opened': {

@@ -522,6 +522,20 @@ int Server::writeSlot(ViewerSlot& slot) {
       lws_callback_on_writable(wsi);
       return 0;
     }
+  }
+  const bool generation_sent = slot.sub->last_sent_sequence != 0 || slot.audio_status.revision != 0;
+  if (generation_sent && slot.sub->clipboard_pending) {
+    if (lws_partial_buffered(wsi)) {
+      lws_callback_on_writable(wsi);
+      return 0;
+    }
+    clipboardNotice(wire, LWS_PRE, slot.sub->generation);
+    if (!writeBinary(wsi, wire)) return -1;
+    slot.sub->clipboard_pending = false;
+    lws_callback_on_writable(wsi);
+    return 0;
+  }
+  if (slot.sub->audio_format != AudioFormat::none) {
     AudioPacket packet;
     bool more = false;
     if (hub.popAudio(slot.sub, steadyMicros(), packet, more)) {
@@ -532,17 +546,6 @@ int Server::writeSlot(ViewerSlot& slot) {
       lws_callback_on_writable(wsi);
       return 0;
     }
-  }
-  if (slot.sub->last_sent_sequence && slot.sub->clipboard_pending) {
-    if (lws_partial_buffered(wsi)) {
-      lws_callback_on_writable(wsi);
-      return 0;
-    }
-    clipboardNotice(wire, LWS_PRE, slot.sub->generation);
-    if (!writeBinary(wsi, wire)) return -1;
-    slot.sub->clipboard_pending = false;
-    lws_callback_on_writable(wsi);
-    return 0;
   }
   std::optional<ViewerPacket> packet;
   std::optional<CursorImage> cursor;

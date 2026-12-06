@@ -29,7 +29,7 @@ function playing() {
 }
 
 function openingMic() {
-  return play(start({ permission: 'granted' }), host({ micDemanded: true }));
+  return play(start({ permission: 'granted' }), host({ micDemanded: true }), { type: 'mic-allow' });
 }
 
 function liveMic() {
@@ -134,14 +134,34 @@ describe('audio reducer', () => {
     assert.deepEqual(effects, [{ type: 'start-output' }]);
   });
 
-  test('opens the microphone when a remote app demands it with permission granted', () => {
-    const { model, effects } = reduceAudio(start({ permission: 'granted' }), host({ micDemanded: true }));
-    assert.deepEqual(model.mic, { state: 'opening', requestId: 1 });
-    assert.equal(model.nextRequestId, 2);
-    assert.deepEqual(effects, [{ type: 'start-output' }, { type: 'open-mic', requestId: 1, constraints: BASE_CONSTRAINTS }]);
-    assert.deepEqual(audioView(model).mic, {
+  test('requires explicit session authorization even when browser permission is already granted', () => {
+    const demanded = reduceAudio(start({ permission: 'granted' }), host({ micDemanded: true }));
+    assert.deepEqual(demanded.model.mic, { state: 'permission-needed' });
+    assert.equal(demanded.model.micAuthorized, false);
+    assert.deepEqual(demanded.effects, [{ type: 'start-output' }]);
+    assert.equal(audioView(demanded.model).mic.pill, 'allow');
+
+    const allowed = reduceAudio(demanded.model, { type: 'mic-allow' });
+    assert.deepEqual(allowed.model.mic, { state: 'opening', requestId: 1 });
+    assert.equal(allowed.model.micAuthorized, true);
+    assert.equal(allowed.model.nextRequestId, 2);
+    assert.deepEqual(allowed.effects, [{ type: 'open-mic', requestId: 1, constraints: BASE_CONSTRAINTS }]);
+    assert.deepEqual(audioView(allowed.model).mic, {
       label: 'Opening microphone…', reason: '', controls: 'enabled', indicator: 'none', pill: 'none', mute: 'mute', block: 'block',
     });
+
+    const reopened = reduceAudio(
+      play(allowed.model, { type: 'mic-opened', requestId: 1 }, host({ micDemanded: false })),
+      host({ micDemanded: true }),
+    );
+    assert.deepEqual(reopened.model.mic, { state: 'opening', requestId: 2 });
+    assert.deepEqual(reopened.effects, [{ type: 'open-mic', requestId: 2, constraints: BASE_CONSTRAINTS }]);
+
+    const reset = reduceAudio(reopened.model, { type: 'session-reset' });
+    assert.equal(reset.model.micAuthorized, false);
+    const nextSession = reduceAudio(reset.model, host({ generation: 2, micDemanded: true }));
+    assert.deepEqual(nextSession.model.mic, { state: 'permission-needed' });
+    assert.deepEqual(nextSession.effects, [{ type: 'start-output' }]);
   });
 
   test('asks for permission and opens the microphone after the allow event', () => {
@@ -509,7 +529,7 @@ describe('audio reducer', () => {
   });
 
   test('keeps a user microphone block across control release and host changes until unblocked', () => {
-    const blocked = play(start({ permission: 'granted' }), host({ micDemanded: true }), { type: 'mic-block' });
+    const blocked = play(liveMic(), { type: 'mic-block' });
     assert.deepEqual(blocked.mic, { state: 'blocked', by: 'user' });
     const viewing = play(blocked, { type: 'input', input: 'viewing' }, host({ generation: 2, microphone: false, micDemanded: false }));
     assert.deepEqual(viewing.mic, { state: 'blocked', by: 'user' });

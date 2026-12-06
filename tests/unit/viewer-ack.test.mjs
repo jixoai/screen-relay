@@ -2018,3 +2018,30 @@ test('a late WebRTC answer on a closed peer still deletes the created server ses
   assert.equal(deletes.length, 1);
   assert.match(deletes[0][0], /\/rtc\/sessions\/42$/);
 });
+
+test('saved browser microphone permission still waits for an explicit click before capturing in a new session', async () => {
+  const media = fakeAudio();
+  let getUserMediaCalls = 0;
+  const origGetUserMedia = media.navigator.mediaDevices.getUserMedia;
+  media.navigator.mediaDevices.getUserMedia = async (...args) => {
+    getUserMediaCalls++;
+    return origGetUserMedia(...args);
+  };
+  media.navigator.permissions = { query: async () => ({ state: 'granted', onchange: null }) };
+  const app = viewer({ audio: media, navigator: media.navigator });
+  await settle();
+  await settle();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.mic | AUDIO.demand | AUDIO.background) });
+  await settle();
+  await settle();
+  assert.equal(audioSnapshot(app).model.permission, 'granted');
+  assert.equal(audioSnapshot(app).model.mic.state, 'permission-needed');
+  assert.equal(getUserMediaCalls, 0);
+  app.document.querySelector('#mic-pill').handlers.click();
+  await settle();
+  await settle();
+  assert.equal(getUserMediaCalls, 1);
+  assert.equal(audioSnapshot(app).model.mic.state, 'live');
+});
