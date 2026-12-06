@@ -2045,3 +2045,31 @@ test('saved browser microphone permission still waits for an explicit click befo
   assert.equal(getUserMediaCalls, 1);
   assert.equal(audioSnapshot(app).model.mic.state, 'live');
 });
+
+test('an audio-only stream adopts the type 10 generation so type 7 clipboard notices sync without a video frame', async () => {
+  const media = fakeAudio();
+  const written = [];
+  media.navigator.clipboard = { writeText: async (text) => { written.push(text); } };
+  const app = viewer({
+    audio: media,
+    navigator: media.navigator,
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, status: 200, json: async () => ({ fps: 60, clipboard: true, audio: true }) };
+      if (path === '/clipboard') return { ok: true, status: 200, json: async () => ({ text: 'audio-only-copy' }) };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const ws = app.sockets[0];
+  ws.onopen();
+  ws.onmessage({ data: audioState(app, AUDIO.output | AUDIO.background, 7, 1) });
+  await settle();
+  clipboardNotice(app, 6);
+  await settle();
+  assert.deepEqual(written, []);
+  clipboardNotice(app, 7);
+  await settle();
+  await settle();
+  assert.deepEqual(written, ['audio-only-copy']);
+});

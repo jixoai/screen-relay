@@ -667,7 +667,8 @@ function isRtcActive(): boolean {
 }
 /** The stream generation in use, which belongs to the RTC session once WebRTC carries the stream and to the WebSocket stream before that. */
 function currentGeneration(): number {
-  return isRtcActive() && liveEvents ? liveEvents.generation : generation;
+  if (isRtcActive() && liveEvents) return liveEvents.generation || (audio.link === 'rtc' ? audio.host?.generation ?? 0 : 0);
+  return generation || (audio.link === 'ws' ? audio.host?.generation ?? 0 : 0);
 }
 /** Reads the engine's WebRTC settings, or null when it does not serve them. */
 async function rtcConfig(): Promise<RtcConfig | null> {
@@ -719,6 +720,7 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
   let message: Message;
   try { message = parseMessage(data); } catch (error) { return; }
   if (message.type === 'audioState') {
+    if (!events.generation) events.generation = message.generation;
     if (events.live) receiveAudioMessage(message, 'rtc');
     else events.audioState = message;
     return;
