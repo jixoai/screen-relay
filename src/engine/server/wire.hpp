@@ -53,6 +53,10 @@ RtcAdmission rtcAdmission(size_t wsViewerCount, size_t wsGrantViewerCount,
                           size_t rtcViewerCount, size_t rtcGrantViewerCount, uint64_t callerGrantId, bool hasReplaceableGrantRtc);
 /** Viewer slots a pending WebRTC offer holds while it settles: one when promoting it adds a viewer, none when it replaces one or no longer fits. */
 size_t rtcOfferSlots(const RtcAdmission& admission);
+/** Reports whether a new RTC offer may preempt an active gathering offer. */
+bool rtcOfferCanPreempt(uint64_t pendingGrantId, uint64_t callerGrantId);
+/** Reports whether a new RTC offer body upload is permitted under per-grant and total upload limits. */
+bool rtcOfferUploadAllowed(bool callerHasUpload, size_t activeUploads, uint64_t callerGrantId);
 enum class RtcOfferOutcome : uint8_t { waiting, answered, failed };
 /** Classifies a pending RTC offer from its answer gate and terminal closed state. */
 RtcOfferOutcome classifyRtcOffer(bool settled, bool hasAnswer, bool sessionClosed);

@@ -47,7 +47,9 @@ const trustedPage = location.protocol === 'https:' || isLoopback(location.hostna
 let cursorAvailable = false, cursorHotX = 0, cursorHotY = 0, pointerPosition: any;
 /** Projects the remote cursor onto whichever surface shows the stream, so it lands on the same spot over WebRTC and on the canvas. */
 function renderCursor() {
-  canvas.style.cursor = cursorAvailable && ready ? 'none' : 'default';
+  const pointer = cursorAvailable && ready ? 'none' : 'default';
+  canvas.style.cursor = isRtcActive() ? 'default' : pointer;
+  video.style.cursor = isRtcActive() ? pointer : 'default';
   const [r, w, h] = isRtcActive() ? videoRect() : [canvas.getBoundingClientRect(), canvas.width, canvas.height];
   const p = pointerPosition;
   cursor.hidden = !cursorAvailable || !ready || !p || p.pointerType === 'touch' || !(w > 0) || !(h > 0) ||
@@ -228,7 +230,8 @@ async function pullRemoteClipboard(manual = false): Promise<void> {
   }
 }
 function remoteClipboardChanged(gen: number) {
-  if (!generation || gen !== generation) return;
+  const active = currentGeneration();
+  if (!active || gen !== active) return;
   clipboardRevision++;
   settleAwaitingCopy(true);
   if (document.hasFocus() && navigator.clipboard?.writeText) pullRemoteClipboard().catch(() => {});
@@ -674,7 +677,7 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
   }
   if (message.type !== 'clipboard') return;
   if (!events.live) { events.clipboard = true; return; }
-  remoteClipboardChanged();
+  remoteClipboardChanged(message.generation);
 }
 /** Builds a receive-only video peer connection with the engine's ICE servers and its channels for input and events. */
 function createPeer(config: RtcConfig, live: boolean): { peer: RTCPeerConnection; input: RTCDataChannel; events: RtcEvents } {
@@ -942,7 +945,7 @@ function tryCutOver(attempt: RtcProbeSession) {
   } else {
     renderCursor();
   }
-  if (events.clipboard) remoteClipboardChanged();
+  if (events.clipboard) remoteClipboardChanged(events.generation);
 }
 /** Attempts a WebRTC session beside the live WebSocket stream, taking over only once its video plays. */
 async function probeRtcUpgrade() {

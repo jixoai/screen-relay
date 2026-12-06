@@ -86,7 +86,7 @@ struct Server {
   uint16_t width = 0, height = 0;
 #ifdef RELAY_RTC
   /** Explicit stage of an in-flight POST /rtc offer before promotion to an active session. */
-  enum class RtcOfferStage : uint8_t { none, receiving_body, gathering };
+  enum class RtcOfferStage : uint8_t { none, gathering };
   struct ActiveRtcSession {
     uint64_t session_id = 0;
     std::shared_ptr<RtcSession> session;
@@ -107,6 +107,7 @@ struct Server {
   struct RtcSlot {
     std::vector<ActiveRtcSession> active;
     PendingRtcOffer offer;
+    std::set<uint64_t> offer_uploads;
     uint64_t next_session_id = 0;
     bool hasOffer() const { return offer.stage != RtcOfferStage::none; }
   };

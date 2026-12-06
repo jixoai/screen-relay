@@ -1415,6 +1415,8 @@ test('the background probe keeps the WebSocket stream live and hands over only o
   assert.equal(stats.transportState, 'rtc-live');
   assert.equal(stats.transport.fallback, true);
   assert.equal(app.document.querySelector('#cursor').hidden, true);
+  assert.equal(video.style.cursor, 'none');
+  assert.equal(app.document.querySelector('#screen').style.cursor, 'default');
   app.document.querySelector('#video').handlers.pointermove({ clientX: 100, clientY: 100, pointerType: 'mouse' });
   assert.equal(app.document.querySelector('#cursor').hidden, false);
   const mark = app.timerCount();
@@ -1426,6 +1428,33 @@ test('the background probe keeps the WebSocket stream live and hands over only o
   assert.equal(ack.getUint32(8), 5);
   assert.equal(ack.getUint32(12), 2);
   assert.equal(ack.byteLength, 24);
+});
+
+test('WebRTC clipboard notices pass the active generation and sync remote copies', async () => {
+  const rtc = fakeRtc();
+  const written = [];
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    navigator: { clipboard: { writeText: async (text) => { written.push(text); } } },
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, clipboard: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/9' }, text: async () => 'answer-sdp' };
+      if (path === '/clipboard') return { ok: true, json: async () => ({ text: 'copied-over-rtc' }) };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  const events = peer.channels.find((channel) => channel.label === 'events');
+  const video = app.document.querySelector('#video');
+  peer.connect();
+  video.handlers.playing();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 9, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 7, generation: 9 }) });
+  await settle();
+  assert.deepEqual(written, ['copied-over-rtc']);
 });
 
 const rtcReport = (bytes, frames, width = 1920, height = 1080) => new Map([

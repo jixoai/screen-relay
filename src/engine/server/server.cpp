@@ -561,25 +561,42 @@ int clipboardWrite(lws* wsi, HttpResponse* response, Server* s) {
   return 0;
 }
 #ifdef RELAY_RTC
+/** Queues a deferred JSON HTTP response on an open client socket when one is not already pending. */
+void queueHttpJson(lws* wsi, unsigned status, const std::string& body) {
+  if (!wsi) return;
+  auto* response = static_cast<HttpResponse*>(lws_wsi_user(wsi));
+  if (!response || response->image) return;
+  response->image = new std::vector<uint8_t>(body.begin(), body.end());
+  response->image_status = status;
+  response->image_type = "application/json";
+  response->image_headers = false;
+  response->offset = 0;
+  lws_callback_on_writable(wsi);
+}
 /** Starts asynchronous ICE gathering for a WebRTC offer without blocking the lws service loop. */
 int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
   std::string offer = std::move(*response->upload);
   const bool complete = offer.size() == response->upload_expected;
   delete response->upload; response->upload = nullptr; response->rtc_offer = false;
-  if (!complete) {
-    if (s->rtc.offer.client == wsi) s->abortPendingRtc(false);
-    return -1;
-  }
-  if (s->rtc.offer.stage != Server::RtcOfferStage::receiving_body || s->rtc.offer.client != wsi) {
-    return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "rtc_busy");
-  }
+  s->rtc.offer_uploads.erase(response->grant_id);
+  lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
+  if (!complete) return -1;
   if (response->grant_id && !s->grants.active(response->grant_id, Grants::Clock::now())) {
-    s->abortPendingRtc(false);
     return errorResponse(wsi, response, HTTP_STATUS_UNAUTHORIZED, "unauthorized");
+  }
+  if (s->rtc.hasOffer()) {
+    if (!rtcOfferCanPreempt(s->rtc.offer.grant_id, response->grant_id)) {
+      return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
+    }
+    lws* preempted = s->rtc.offer.client;
+    s->abortPendingRtc(false);
+    if (preempted) {
+      lws_set_timer_usecs(preempted, LWS_SET_TIMER_USEC_CANCEL);
+      queueHttpJson(preempted, HTTP_STATUS_CONFLICT, "{\"error\":\"busy\"}");
+    }
   }
   const RtcAdmission admission = s->planRtcAdmission(response->grant_id);
   if (!admission.allowed) {
-    s->abortPendingRtc(false);
     return errorResponse(wsi, response, HTTP_STATUS_SERVICE_UNAVAILABLE, "viewer_limit");
   }
   const bool can_input = response->socket != Socket::watch;
@@ -588,6 +605,7 @@ int rtcOfferStart(lws* wsi, HttpResponse* response, Server* s) {
   cb.request_keyframe = [s] { s->hub.requestKeyframe(); };
   cb.profile_level_id = [s] { return s->hub.profileLevelId(); };
   auto session = std::make_shared<RtcSession>(s->config.ice_servers, can_input, response->grant_id == 0, std::move(cb));
+  s->rtc.offer.client = wsi;
   s->rtc.offer.session = session;
   s->rtc.offer.stage = Server::RtcOfferStage::gathering;
   s->rtc.offer.can_input = can_input;
@@ -669,7 +687,11 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
           }
           requested_socket = Socket::watch;
         }
-        if (s->rtc.hasOffer()) {
+        if (s->rtc.hasOffer() && !rtcOfferCanPreempt(s->rtc.offer.grant_id, response->grant_id)) {
+          return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
+        }
+        if (!rtcOfferUploadAllowed(s->rtc.offer_uploads.count(response->grant_id) != 0,
+                                   s->rtc.offer_uploads.size(), response->grant_id)) {
           return errorResponse(wsi, response, HTTP_STATUS_CONFLICT, "busy");
         }
         const RtcAdmission admission = s->planRtcAdmission(response->grant_id);
@@ -680,10 +702,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
         if (!unsignedNumber(header(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH), length) || !length || length > 65536) {
           return errorResponse(wsi, response, HTTP_STATUS_BAD_REQUEST, "invalid_offer");
         }
-        s->rtc.offer.stage = Server::RtcOfferStage::receiving_body;
-        s->rtc.offer.client = wsi;
-        s->rtc.offer.grant_id = response->grant_id;
-        s->rtc.offer.can_input = false;
+        s->rtc.offer_uploads.insert(response->grant_id);
         lws_set_timer_usecs(wsi, 5000000);
         response->socket = requested_socket;
         response->upload = new std::string();
@@ -911,6 +930,10 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       auto* response = static_cast<HttpResponse*>(user);
       closeScreenshot(s, wsi, response); s->forgetInput(wsi); s->clipboard.forget(wsi);
 #ifdef RELAY_RTC
+      if (response && response->rtc_offer) {
+        s->rtc.offer_uploads.erase(response->grant_id);
+        response->rtc_offer = false;
+      }
       if (s->rtc.offer.client == wsi) s->abortPendingRtc(false);
 #endif
       if (response) { delete response->upload; response->upload = nullptr; }
@@ -1171,20 +1194,17 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
       if (s->closing.erase(wsi)) return -1;
       if (s->screenshot_client == wsi) { closeScreenshot(s, wsi, static_cast<HttpResponse*>(user)); return -1; }
 #ifdef RELAY_RTC
+      if (auto* response = static_cast<HttpResponse*>(user); response && response->rtc_offer) {
+        s->rtc.offer_uploads.erase(response->grant_id);
+        delete response->upload; response->upload = nullptr; response->rtc_offer = false;
+        return -1;
+      }
       if (s->rtc.offer.client == wsi) {
         const bool gathering = s->rtc.offer.stage == Server::RtcOfferStage::gathering;
         s->abortPendingRtc(false);
         if (gathering) {
-          auto* response = static_cast<HttpResponse*>(user);
-          if (response && !response->image) {
-            const std::string body = "{\"error\":\"rtc_timeout\"}";
-            response->image = new std::vector<uint8_t>(body.begin(), body.end());
-            response->image_status = HTTP_STATUS_SERVICE_UNAVAILABLE;
-            response->image_type = "application/json";
-            response->image_headers = false; response->offset = 0;
-            lws_callback_on_writable(wsi);
-            return 0;
-          }
+          queueHttpJson(wsi, HTTP_STATUS_SERVICE_UNAVAILABLE, "{\"error\":\"rtc_timeout\"}");
+          return 0;
         }
         return -1;
       }
