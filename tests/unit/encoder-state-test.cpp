@@ -308,12 +308,19 @@ int main() {
     uint64_t idr_bytes = 0;
     uint64_t p_bytes = 0;
     constexpr int frames = 20;
+    uint32_t rng = 0x12345678u;
     for (int f = 0; f < frames; ++f) {
       const auto planes = enc.planes();
       for (int y = 0; y < high_fps.height; ++y) {
         uint8_t* row = planes.data[0] + size_t(y) * size_t(planes.stride[0]);
-        for (int x = 0; x < high_fps.width; ++x) {
-          row[x] = uint8_t((((x + f * 17) ^ (y + f * 9)) & 15) ? 35 : 220);
+        for (int x = 0; x < high_fps.width; x += 4) {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          row[x] = uint8_t(rng);
+          row[x + 1] = uint8_t(rng >> 8);
+          row[x + 2] = uint8_t(rng >> 16);
+          row[x + 3] = uint8_t(rng >> 24);
         }
       }
       std::memset(planes.data[1], 128, size_t(planes.stride[1]) * size_t(high_fps.height / 2));
