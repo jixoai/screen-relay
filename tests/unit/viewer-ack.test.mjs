@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
-function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '' } = {}) {
-  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [];
+function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc } = {}) {
+  const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
   const decodeQueue = [];
-  let now = 0, nextAnimationFrame = 1;
+  let now = 0, nextAnimationFrame = 1, nextInterval = 1;
   const element = () => {
     const children = {};
     return {
@@ -14,7 +14,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
       value: '', attributes: {}, handlers: {}, text: '', textWrites: 0,
       get textContent() { return this.text; },
       set textContent(value) { this.text = value; this.textWrites++; },
-      getContext: () => ({ drawImage(frame) { trace.push(['draw', frame.timestamp]); } }),
+      getContext: () => ({ drawImage(frame) { trace.push(['draw', frame.timestamp]); }, putImageData() {} }),
       addEventListener(name, callback) {
         const previous = this.handlers[name];
         this.handlers[name] = previous ? (event) => { previous(event); callback(event); } : callback;
@@ -70,17 +70,20 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   document.activeElement = document.body;
   const context = createContext({
     document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
-    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', hash, pathname: '/', search: '' },
+    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
     history: { replaceState() {} },
-    URL, URLSearchParams, AbortSignal, WebSocket: Socket, VideoDecoder: Decoder,
+    URL, URLSearchParams, AbortSignal, AbortController, WebSocket: Socket, VideoDecoder: Decoder,
     EncodedVideoChunk: class { constructor(options) { Object.assign(this, options); } },
+    ImageData: class { constructor(pixels, width, height) { this.pixels = pixels; this.width = width; this.height = height; } },
     MutationObserver: class { observe() {} }, ResizeObserver: class { observe() {} },
-    performance: { now: () => now }, setInterval: () => 1, clearInterval() {},
+    performance: { now: () => now },
+    setInterval: (callback) => { const id = nextInterval++; intervals.set(id, callback); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
     setTimeout: (callback) => timers.push(callback) - 1,
     clearTimeout(id) { delete timers[id]; }, navigator,
     requestAnimationFrame(callback) { const id = nextAnimationFrame++; animationFrames.set(id, callback); return id; },
     cancelAnimationFrame(id) { animationFrames.delete(id); },
-    fetch, localStorage: storage,
+    fetch, localStorage: storage, ...rtc?.globals,
   });
   runInContext(readFileSync('dist/viewer/viewer.js', 'utf8'), context);
   const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1) => runInContext(`(() => {
@@ -111,7 +114,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     callback?.();
   };
   const timersAfter = (mark) => { const end = timers.length; for (let index = mark; index < end; index++) runTimer(index); };
-  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
+  return { context, document, listeners, windowListeners, sockets, trace, frame, tick, refresh, hudTick: async () => { for (const callback of [...intervals.values()]) await callback(); }, intervalCount: () => intervals.size, timerCount: () => timers.length, timersAfter, runTimer, setTime: (time) => { now = time; }, decodeAll: () => { while (decodeQueue.length) decodeQueue.shift()(); } };
 }
 
 const traced = (app, type) => app.trace.filter((event) => event[0] === type).map((event) => event[1]);
@@ -580,7 +583,7 @@ test('an ACK reports how long the frame sat in the viewer, in microseconds', () 
   assert.deepEqual(app.sockets[0].waits, [40000]);
 });
 
-function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60 }) {
+function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 60, displayRate = 60 }) {
   const app = viewer(), interval = 1000 / rate, base = 50, drawnAt = [], arrivals = [];
   let sequence = 0, lastDrawn = 0;
   for (let capture = 0; capture < seconds * 1000; capture += interval) {
@@ -595,7 +598,7 @@ function playout({ seconds, stall = () => 0, idleAt = -1, idleJump = 0, rate = 6
       lastArrival = time;
       next++;
     }
-    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / 60; }
+    if (time >= refreshAt) { app.refresh(time); refreshAt += 1000 / displayRate; }
     const drawn = traced(app, 'draw').length;
     if (drawn !== lastDrawn) { drawnAt.push(time); lastDrawn = drawn; }
   }
@@ -644,6 +647,22 @@ test('every frame is acknowledged once and in order under stalls', () => {
   assert.ok(acked.length >= frames - 8);
   const closed = traced(app, 'close').slice(0, acked.length);
   assert.deepEqual(closed, [...closed].sort((a, b) => a - b));
+});
+
+test('an oversampled 240 fps stream draws the latest due frame smoothly on both 60 Hz and 120 Hz displays', () => {
+  for (const [displayRate, minUs, maxUs] of [[60, 12_000, 22_000], [120, 4_000, 13_000]]) {
+    const { app, frames } = playout({ seconds: 3, rate: 240, displayRate });
+    const drawn = traced(app, 'draw');
+    const acked = traced(app, 'ack');
+    assert.deepEqual(acked, Array.from({ length: acked.length }, (_, index) => index + 1));
+    assert.ok(acked.length >= frames - 4);
+    const steady = drawn.slice(10, -2);
+    const gapsUs = steady.slice(1).map((stamp, i) => stamp - steady[i]);
+    const maxGapUs = Math.max(...gapsUs);
+    const minGapUs = Math.min(...gapsUs);
+    assert.ok(maxGapUs <= maxUs, `${displayRate} Hz: maxGapUs=${maxGapUs} (min=${minGapUs})`);
+    assert.ok(minGapUs >= minUs, `${displayRate} Hz: minGapUs=${minGapUs} (max=${maxGapUs})`);
+  }
 });
 
 const FRAME_MS = 16.667;
@@ -1255,3 +1274,368 @@ test('an ended grant stays disconnected until a new credential is supplied', () 
   assert.equal(app.sockets.at(-1).url, 'ws://localhost/stream?clipboard=1');
   assert.equal(action('control').hidden, false);
 });
+
+test('a WebRTC link falls back to the WebSocket stream when the engine does not offer WebRTC', async () => {
+  const app = viewer({ hash: '#transport=rtc' });
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'rtc');
+  assert.equal(stats.transportState, 'rtc-fallback-ws');
+  assert.equal(stats.transport.reason, 'the engine does not offer WebRTC');
+});
+
+test('a WebRTC-only link reports the failure and opens no WebSocket', async () => {
+  const app = viewer({ hash: '#transport=rtc-only' });
+  await settle();
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'WebRTC failed: the engine does not offer WebRTC');
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'rtc-only');
+  assert.equal(stats.transportState, 'rtc-failed');
+  assert.equal(stats.transport.reason, 'the engine does not offer WebRTC');
+});
+
+function fakeRtc() {
+  const peers = [];
+  class Channel {
+    constructor(label) { this.label = label; this.readyState = 'open'; this.binaryType = ''; this.sent = []; this.onmessage = null; }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 'closed'; }
+  }
+  class Peer {
+    constructor() { this.connectionState = 'new'; this.iceGatheringState = 'complete'; this.channels = []; peers.push(this); }
+    addTransceiver() { return { receiver: {}, setCodecPreferences() {} }; }
+    createDataChannel(label) { const channel = new Channel(label); this.channels.push(channel); return channel; }
+    async createOffer() { return { type: 'offer', sdp: 'offer-sdp' }; }
+    async setLocalDescription(description) { this.localDescription = description; }
+    async setRemoteDescription(description) { this.remoteDescription = description; }
+    addEventListener() {}
+    async getStats() { return this.statsSource ? this.statsSource() : new Map(); }
+    close() { this.closed = true; }
+    connect() { this.connectionState = 'connected'; this.onconnectionstatechange?.(); }
+  }
+  return {
+    peers,
+    globals: {
+      RTCPeerConnection: Peer,
+      RTCRtpReceiver: { getCapabilities: () => null },
+      MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
+    },
+  };
+}
+
+function rtcMessage(app, { type, generation, sequence = 0, cursor = false }) {
+  return runInContext(`(() => {
+    const data = new ArrayBuffer(${cursor ? 44 : 20}), view = new DataView(data);
+    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, ${type});
+    view.setUint32(8, ${generation}); view.setUint32(12, ${sequence}); view.setUint32(16, ${cursor ? 24 : 0});
+    ${cursor ? 'view.setUint16(20, 2); view.setUint16(22, 2); new Uint8Array(data, 28).fill(255);' : ''}
+    return data;
+  })()`, app.context);
+}
+
+const ackTypes = (channel) => channel.sent.filter((bytes) => bytes[5] === 2);
+
+test('the default transport opens the WebSocket at once and stays live when the engine has no WebRTC', async () => {
+  const requests = [];
+  const app = viewer({
+    fetch: async (path) => {
+      requests.push(path);
+      return path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, clipboard: true, rtc: false, encoder: 'h264' }) } : { ok: false, status: 404 };
+    },
+  });
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.sockets[0].url, 'ws://localhost/stream?clipboard=1');
+  await settle();
+  app.sockets[0].onopen();
+  app.frame(1);
+  app.tick(0);
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'auto');
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'idle');
+  assert.equal(stats.probe, null);
+  assert.deepEqual(requests, ['/capabilities']);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+  assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
+  assert.equal(app.sockets[0].readyState, 1);
+});
+
+test('an explicit WebSocket transport never probes WebRTC, even when the engine offers it', async () => {
+  const requests = [];
+  const app = viewer({
+    hash: '#transport=ws',
+    rtc: fakeRtc(),
+    fetch: async (path) => {
+      requests.push(path);
+      return path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, rtc: true }) } : { ok: false, status: 404 };
+    },
+  });
+  app.sockets[0].onopen();
+  await settle();
+  const stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'ws');
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'unavailable');
+  assert.deepEqual(requests, ['/capabilities']);
+});
+
+test('the background probe keeps the WebSocket stream live and hands over only once its video plays', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  const app = viewer({
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, encoder: 'h264', transfer_tier: 2 }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      return { ok: false, status: 404 };
+    },
+  });
+  const video = app.document.querySelector('#video');
+  video.hidden = true;
+  app.sockets[0].onopen();
+  app.frame(1);
+  await settle();
+  await settle();
+  assert.equal(rtc.peers.length, 1);
+  const peer = rtc.peers[0], events = peer.channels[1];
+  assert.deepEqual(requests, [['/capabilities', 'GET'], ['/rtc/config', 'GET'], ['/rtc', 'POST']]);
+  let stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(stats.transport.rtcProbe, 'probing');
+  assert.equal(app.sockets[0].readyState, 1);
+  const probeMark = app.timerCount();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 5, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 6, generation: 5, cursor: true }) });
+  app.timersAfter(probeMark);
+  assert.equal(ackTypes(events).length, 1);
+  assert.equal(app.document.querySelector('#cursor').hidden, true);
+  peer.connect();
+  stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportState, 'ws-live');
+  assert.equal(app.sockets[0].readyState, 1);
+  assert.equal(app.document.querySelector('#screen').hidden, false);
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.handlers.playing();
+  assert.equal(app.sockets[0].readyState, 2);
+  assert.equal(app.sockets[0].events.at(-1), 'close');
+  assert.equal(app.document.querySelector('#screen').hidden, true);
+  assert.equal(video.hidden, false);
+  stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.transportMode, 'auto');
+  assert.equal(stats.transportState, 'rtc-live');
+  assert.equal(stats.transport.fallback, true);
+  assert.equal(app.document.querySelector('#cursor').hidden, true);
+  assert.equal(video.style.cursor, 'none');
+  assert.equal(app.document.querySelector('#screen').style.cursor, 'default');
+  app.document.querySelector('#video').handlers.pointermove({ clientX: 100, clientY: 100, pointerType: 'mouse' });
+  assert.equal(app.document.querySelector('#cursor').hidden, false);
+  const mark = app.timerCount();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 5, sequence: 2 }) });
+  app.timersAfter(mark);
+  const acks = ackTypes(events);
+  assert.equal(acks.length, 2);
+  const ack = new DataView(acks.at(-1).buffer, acks.at(-1).byteOffset, acks.at(-1).byteLength);
+  assert.equal(ack.getUint32(8), 5);
+  assert.equal(ack.getUint32(12), 2);
+  assert.equal(ack.byteLength, 24);
+});
+
+test('WebRTC clipboard notices pass the active generation and sync remote copies', async () => {
+  const rtc = fakeRtc();
+  const written = [];
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    navigator: { clipboard: { writeText: async (text) => { written.push(text); } } },
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, clipboard: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/9' }, text: async () => 'answer-sdp' };
+      if (path === '/clipboard') return { ok: true, json: async () => ({ text: 'copied-over-rtc' }) };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  const events = peer.channels.find((channel) => channel.label === 'events');
+  const video = app.document.querySelector('#video');
+  peer.connect();
+  video.handlers.playing();
+  events.onmessage({ data: rtcMessage(app, { type: 1, generation: 9, sequence: 1 }) });
+  events.onmessage({ data: rtcMessage(app, { type: 7, generation: 9 }) });
+  await settle();
+  assert.deepEqual(written, ['copied-over-rtc']);
+});
+
+const rtcReport = (bytes, frames, width = 1920, height = 1080) => new Map([
+  ['inbound-1', { type: 'inbound-rtp', kind: 'video', bytesReceived: bytes, framesDecoded: frames, frameWidth: width, frameHeight: height }],
+]);
+
+async function rtcViewer() {
+  const rtc = fakeRtc();
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path) => {
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true, encoder: 'h264', transfer_tier: 2 }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const peer = rtc.peers[0];
+  const video = app.document.querySelector('#video');
+  video.videoWidth = 1920;
+  video.videoHeight = 1080;
+  peer.connect();
+  return { rtc, app, peer, video, hud: () => app.document.querySelector('#hud').textContent };
+}
+
+test('the HUD reports drawn FPS and stream Mbps over WebRTC', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  peer.statsSource = () => rtcReport(100_000_000, 60);
+  video.handlers.playing();
+  await settle();
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+  assert.equal(app.context.window.nativeStats.drawn, 0);
+  peer.statsSource = () => rtcReport(102_000_000, 120);
+  app.setTime(1000);
+  await app.hudTick();
+  assert.match(hud(), /Stream 1920x1080 @ 60 fps · h264 · tier 2 · WebRTC/);
+  assert.match(hud(), /Drawn FPS: 60\.0/);
+  assert.match(hud(), /Stream Mbps: 16\.00/);
+  assert.equal(app.context.window.nativeStats.bytes, 2_000_000);
+  assert.equal(app.context.window.nativeStats.drawn, 60);
+});
+
+test('presented video frames drive the WebRTC FPS when requestVideoFrameCallback exists', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  const callbacks = [];
+  video.requestVideoFrameCallback = (callback) => { callbacks.push(callback); return callbacks.length; };
+  video.cancelVideoFrameCallback = () => {};
+  peer.statsSource = () => rtcReport(1_000_000, 300);
+  video.handlers.playing();
+  await settle();
+  assert.equal(callbacks.length, 1);
+  app.setTime(1000);
+  const tick = app.hudTick();
+  callbacks.shift()();
+  callbacks.shift()();
+  callbacks.shift()();
+  await tick;
+  assert.equal(app.context.window.nativeStats.drawn, 3);
+  assert.match(hud(), /Drawn FPS: 3\.0/);
+});
+
+test('WebRTC stats samples never overlap and a counter reset does not report a rate', async () => {
+  const { app, peer, video, hud } = await rtcViewer();
+  const pending = [];
+  peer.statsSource = () => new Promise((resolve) => pending.push(resolve));
+  video.handlers.playing();
+  assert.equal(pending.length, 1);
+  app.setTime(1000);
+  const first = app.hudTick();
+  assert.equal(pending.length, 1);
+  pending[0](rtcReport(100_000_000, 60));
+  await settle();
+  await first;
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+  peer.statsSource = () => new Promise((resolve) => pending.push(resolve));
+  app.setTime(2000);
+  const second = app.hudTick();
+  assert.equal(pending.length, 2);
+  pending[1](rtcReport(10, 61));
+  await second;
+  peer.statsSource = () => rtcReport(10, 61);
+  app.setTime(3000);
+  await app.hudTick();
+  assert.match(hud(), /Stream Mbps: 0\.00/);
+  assert.equal(app.context.window.nativeStats.bytes, 0);
+});
+
+test('falling back from WebRTC waits for the session delete before opening the WebSocket', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  let settleDelete;
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') return { ok: true, headers: { get: () => '/rtc/sessions/7' }, text: async () => 'answer-sdp' };
+      if (options.method === 'DELETE') return new Promise((resolve) => { settleDelete = () => resolve({ ok: true }); });
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  await settle();
+  const peer = rtc.peers[0], video = app.document.querySelector('#video');
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  peer.statsSource = () => rtcReport(2_000_000, 0, 1280, 720);
+  peer.connect();
+  video.handlers.playing();
+  await settle();
+  peer.connectionState = 'failed';
+  peer.onconnectionstatechange();
+  assert.equal(app.sockets.length, 0);
+  const deletes = requests.filter(([, method]) => method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.match(deletes[0][0], /\/rtc\/sessions\/7$/);
+  assert.equal(typeof settleDelete, 'function');
+  settleDelete();
+  await settle();
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  app.sockets[0].onopen();
+  app.setTime(1000);
+  await app.hudTick();
+  app.frame(1, 1280, 720, 100_000);
+  app.setTime(2000);
+  await app.hudTick();
+  assert.match(app.document.querySelector('#hud').textContent, /· WS ·/);
+  assert.match(app.document.querySelector('#hud').textContent, /Drawn FPS: 1\.0/);
+  assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
+});
+
+test('a late WebRTC answer on a closed peer still deletes the created server session', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  let resolveOffer;
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') {
+        return await new Promise((resolve) => { resolveOffer = resolve; });
+      }
+      if (options.method === 'DELETE') return { ok: true, status: 204 };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  peer.setRemoteDescription = async () => { throw new Error('InvalidStateError: peer closed'); };
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  resolveOffer({ ok: true, headers: { get: () => '/rtc/sessions/42' }, text: async () => 'answer-sdp' });
+  await settle();
+  await settle();
+  const deletes = requests.filter(([, method]) => method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.match(deletes[0][0], /\/rtc\/sessions\/42$/);
+});
+
