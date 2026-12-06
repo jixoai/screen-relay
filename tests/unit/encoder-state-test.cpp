@@ -300,6 +300,40 @@ int main() {
     assert(!real_ctrl.profileLevelId().empty());
   }
 
+  {
+    EncoderController x264_ctrl;
+    EncoderConfig high_fps{"x264", 1280, 720, 240, 8'000'000, true};
+    x264_ctrl.open(high_fps, {});
+    auto& enc = x264_ctrl.active();
+    uint64_t idr_bytes = 0;
+    uint64_t p_bytes = 0;
+    constexpr int frames = 20;
+    for (int f = 0; f < frames; ++f) {
+      const auto planes = enc.planes();
+      for (int y = 0; y < high_fps.height; ++y) {
+        uint8_t* row = planes.data[0] + size_t(y) * size_t(planes.stride[0]);
+        for (int x = 0; x < high_fps.width; ++x) {
+          row[x] = uint8_t((((x + f * 17) ^ (y + f * 9)) & 15) ? 35 : 220);
+        }
+      }
+      std::memset(planes.data[1], 128, size_t(planes.stride[1]) * size_t(high_fps.height / 2));
+      EncodeRequest req;
+      req.pts_us = int64_t(f) * 33'333;
+      req.tag = uint64_t(f + 1);
+      req.force_idr = (f == 0);
+      req.bitrate_bps = high_fps.bitrate_bps;
+      std::string err;
+      assert(enc.submit(req, err));
+      std::vector<EncodeResult> out;
+      assert(enc.poll(out, false) && out.size() == 1 && out[0].status == EncodeStatus::encoded);
+      if (f == 0) idr_bytes = out[0].annex_b.size();
+      else p_bytes += out[0].annex_b.size();
+    }
+    const uint64_t avg_p = p_bytes / uint64_t(frames - 1);
+    assert(idr_bytes >= 50'000);
+    assert(avg_p >= 12'000);
+  }
+
   std::puts("encoder state machine checks passed");
   return 0;
 }
