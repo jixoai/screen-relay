@@ -23,14 +23,6 @@ To prepare a release:
 5. Run `node scripts/check-version-sync.mjs`. CI runs the same check on every PR.
 6. Open a PR and merge it to `main`.
 
-When the PR merges, the Release workflow checks whether npm, PyPI, and GitHub Releases already have the version in `package.json`. It builds the npm tarball and the Python launcher in `python/` in parallel, tests the built wheel and sdist, and then pauses once at the `Release` environment.
-
-Approving `Release` runs one publish job that publishes `screen-relay` to npm and `screen-relay` to PyPI without waiting for npm propagation, then creates the `v<version>` GitHub release automatically. The GitHub release has no engine binaries: `screen-relay install` builds the engine on each machine. The release body is the text between the markers in `CHANGELOG.md`.
-
-Each target is skipped if it already has the version, so retrying a failed run from the Actions tab on `main` publishes only what is missing. If both npm and PyPI already have the version and only the GitHub release is missing, the workflow skips the `Release` approval and creates the release.
-
-Publishing uses npm trusted publishing and PyPI trusted publishing from the `Release` environment, so the workflow needs no npm or PyPI token. The PyPI trusted publisher for `screen-relay` names the `vercel-labs/screen-relay` repository, the `release.yml` workflow, and the `Release` environment. The `Release` environment has required reviewers, so the publish job waits once in the Actions run until one of them approves it.
-
 ### Writing the changelog
 
 Review the git log since the last release tag and write the entry in `CHANGELOG.md`. Group changes under `### New Features`, `### Bug Fixes`, `### Improvements`, and `### Documentation`, and leave out a group that has no changes. Bold the name of the feature or fix, describe it in one sentence, and put the PR numbers in parentheses.
