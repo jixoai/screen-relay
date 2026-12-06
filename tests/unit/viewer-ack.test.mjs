@@ -1608,3 +1608,34 @@ test('falling back from WebRTC waits for the session delete before opening the W
   assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
 });
 
+test('a late WebRTC answer on a closed peer still deletes the created server session', async () => {
+  const rtc = fakeRtc();
+  const requests = [];
+  let resolveOffer;
+  const app = viewer({
+    hash: '#transport=rtc',
+    rtc,
+    fetch: async (path, options = {}) => {
+      requests.push([path, options.method ?? 'GET']);
+      if (path === '/capabilities') return { ok: true, json: async () => ({ fps: 60, rtc: true }) };
+      if (path === '/rtc/config') return { ok: true, json: async () => ({ enabled: true }) };
+      if (path === '/rtc') {
+        return await new Promise((resolve) => { resolveOffer = resolve; });
+      }
+      if (options.method === 'DELETE') return { ok: true, status: 204 };
+      return { ok: false, status: 404 };
+    },
+  });
+  await settle();
+  const peer = rtc.peers[0];
+  peer.setRemoteDescription = async () => { throw new Error('InvalidStateError: peer closed'); };
+  app.document.hidden = true;
+  app.listeners.visibilitychange();
+  resolveOffer({ ok: true, headers: { get: () => '/rtc/sessions/42' }, text: async () => 'answer-sdp' });
+  await settle();
+  await settle();
+  const deletes = requests.filter(([, method]) => method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.match(deletes[0][0], /\/rtc\/sessions\/42$/);
+});
+
