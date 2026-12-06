@@ -371,7 +371,7 @@ class LibavEncoder final : public VideoEncoder {
     }
     res.status = EncodeStatus::encoded;
     res.keyframe = keyframe;
-    res.converged = job.refinement && res.annex_b.size() <= rate / (4ull * std::max(1u, config_.fps));
+    res.converged = job.refinement && res.annex_b.size() <= rate / (4ull * std::min(std::max(1u, config_.fps), 60u));
     res.encode_ns = encode_ns;
     return res;
   }
