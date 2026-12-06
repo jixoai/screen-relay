@@ -18,10 +18,10 @@
 
 - **Multi-viewer sessions** share one capture and encode pass across connected viewers instead of encoding separately for each viewer (#86)
 - **High-refresh streams** pace oversampled frames to the viewer display's refresh rate and hold `x264` quality at 120 and 240 fps (#85, #87)
-- **Desktop audio** is captured by a PulseAudio daemon that each Linux session owns, on macOS 13 and later without a driver, and by WASAPI on Windows (#133)
+- **Desktop audio** uses a private PulseAudio daemon for managed Linux sessions (or the existing PulseAudio or `pipewire-pulse` server for attached `--display` sessions, and none when audio is disabled), captures natively on macOS 13 and later without a driver, and uses WASAPI on Windows (#133)
 - The **viewer** keeps audio playing while its tab is hidden and suspends the video instead of dropping the connection (#134)
 - The **Node SDK** reports encoder, transfer tier, WebRTC, and audio capabilities, streams live PCM16 audio via `connect({ audio: true })`, and adds `recordAudio()` and `injectAudio()` helpers (#88, #135)
-- The **Vercel Sandbox image** builds on the universal base image with Python 3.14 and `uv` next to Node.js and rebuilds on a weekly schedule (#126, #128)
+- The **Vercel Sandbox image** builds on the universal base image with Python 3.14 and `uv` next to Node.js and rebuilds on a daily schedule (#126, #128)
 
 ### Documentation
 
