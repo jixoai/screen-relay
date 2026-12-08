@@ -26,6 +26,8 @@ test('a bridge with only private candidates is skipped for remote pages', () => 
   assert.equal(bridgeReachable(local, 'kzf.desk.fde2e.com'), false);
   assert.equal(bridgeReachable({ hasPublicAddress: true, hasTurn: false }, 'kzf.desk.fde2e.com'), true);
   assert.equal(bridgeReachable({ hasPublicAddress: false, hasTurn: true }, 'kzf.desk.fde2e.com'), true);
+  // STUN alone is enough: it teaches the bridge its NAT mapping for hole punching.
+  assert.equal(bridgeReachable({ hasPublicAddress: false, hasTurn: false, hasStun: true }, 'kzf.desk.fde2e.com'), true);
   assert.equal(bridgeReachable(null, 'kzf.desk.fde2e.com'), true);
 });
 

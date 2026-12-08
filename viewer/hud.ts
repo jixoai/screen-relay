@@ -65,11 +65,16 @@ export function isLocalHostname(host: string): boolean {
  * Whether a bridge that only knows its own private addresses could still be reached.
  *
  * Host candidates on loopback and RFC 1918 addresses are useless to a browser on another
- * network, so a remote page needs either a routable address or a TURN relay on the bridge.
+ * network, so a remote page needs a routable address, a TURN relay, or STUN to learn the
+ * NAT mapping for hole punching.
  */
-export function bridgeReachable(reach: { hasPublicAddress: boolean; hasTurn: boolean } | null, host: string): boolean {
+export function bridgeReachable(
+  reach: { hasPublicAddress: boolean; hasTurn: boolean; hasStun?: boolean } | null,
+  host: string,
+): boolean {
   if (!reach || isLocalHostname(host)) return true;
-  return reach.hasPublicAddress || reach.hasTurn;
+  // STUN is enough to learn the NAT mapping, so hole punching can still succeed.
+  return reach.hasPublicAddress || reach.hasTurn || reach.hasStun === true;
 }
 
 /** Names the desktop the engine drives, as reported by /capabilities "backend". */

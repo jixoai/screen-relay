@@ -741,7 +741,7 @@ let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
 /** What the bridge can offer a remote peer: a routable address or a TURN relay. */
-let bridgeReach: { hasPublicAddress: boolean; hasTurn: boolean } | null = null;
+let bridgeReach: { hasPublicAddress: boolean; hasTurn: boolean; hasStun: boolean } | null = null;
 /** True when desk serves this page: it owns the device credential, so the page must not ask for one. */
 let deskManaged = false;
 /** Desktop the engine drives, reported by /capabilities: macos, windows, x11 or wayland. */
@@ -816,6 +816,7 @@ function bridgeConfig(): Promise<RtcConfig | null> {
           bridgeReach = {
             hasPublicAddress: reach?.hasPublicAddress === true,
             hasTurn: reach?.hasTurn === true,
+            hasStun: reach?.hasStun === true,
           };
         }
       } catch { /* no bridge: keep the WebSocket stream */ }
