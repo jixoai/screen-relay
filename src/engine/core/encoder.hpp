@@ -151,6 +151,12 @@ class EncoderController {
   static constexpr unsigned budget_window_frames = 30;
   static constexpr unsigned budget_miss_threshold = 24;
   static constexpr unsigned recovery_healthy_streak = 120;
+  /** Encode time above this at the given fps counts against the hardware budget. Software fallback
+   *  is slower than the hardware path it replaces, so the limit keeps 50% headroom and only a
+   *  sustained overshoot degrades the lane. */
+  static constexpr uint64_t budgetNanos(unsigned fps) {
+    return (1000000000ull * 15) / (10ull * std::max(1u, fps));
+  }
 
   explicit EncoderController(EncoderFactories factories = {});
 
@@ -185,6 +191,8 @@ class EncoderController {
   bool switchToSoftware(std::string& error);
   EncoderDecision fallBackFromHardware(const std::string& reason, EncoderAction on_success);
   EncoderDecision handleHardwareFailure(const std::string& reason);
+  /** Re-opens hardware after a software fallback once its cooldown expired; true when it switched. */
+  bool tryRecoverHardware();
   EncoderDecision publishHardwareFrame(uint64_t encode_ns);
 
   EncoderFactories factories_;
@@ -198,6 +206,8 @@ class EncoderController {
   unsigned consecutive_sw_failures_ = 0;
   bool hw_recovered_once_ = false;
   unsigned healthy_hw_frames_ = 0;
+  /** Encoder name that forced the software fallback, so recovery can retry exactly that one. */
+  std::string failed_hw_name_;
   std::array<bool, budget_window_frames> budget_misses_{};
   unsigned budget_count_ = 0;
   unsigned budget_index_ = 0;

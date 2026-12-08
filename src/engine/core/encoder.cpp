@@ -296,14 +296,16 @@ void EncoderController::open(const EncoderConfig& config, EncoderReadyCallback o
 
 EncoderDecision EncoderController::fallBackFromHardware(const std::string& reason, EncoderAction on_success) {
   const std::string failed_name = encoder_ ? encoder_->name() : "hardware";
+  failed_hw_name_ = failed_name;
   state_ = EncoderState::hardware_degraded;
   markCooldown(failed_name, std::chrono::steady_clock::now() + hardware_cooldown);
   ++fallback_count_;
-  std::fprintf(stderr, "capture: %s: %s; switching to x264\n", failed_name.c_str(), reason.c_str());
   std::string sw_error;
   if (!switchToSoftware(sw_error)) {
     return {EncoderAction::fatal, false, sw_error.empty() ? reason : sw_error};
   }
+  std::fprintf(stderr, "capture: %s: %s; switching to software (%s)\n", failed_name.c_str(),
+               reason.c_str(), encoder_ ? encoder_->name().c_str() : "software");
   return {on_success, true, reason};
 }
 
@@ -327,8 +329,37 @@ EncoderDecision EncoderController::handleHardwareFailure(const std::string& reas
   return fallBackFromHardware(reason, EncoderAction::recover_idr);
 }
 
+bool EncoderController::tryRecoverHardware() {
+  if (config_.preference != "auto" || failed_hw_name_.empty() || !factories_.hardware) return false;
+  if (hardwareEncoderCoolingDown(failed_hw_name_)) return false;
+  std::string probe_error;
+  std::unique_ptr<VideoEncoder> hw;
+  try {
+    hw = factories_.hardware(config_, on_ready_, probe_error);
+  } catch (const std::exception& error) {
+    probe_error = error.what();
+  }
+  if (!hw || !probeEncoder(*hw, probe_error)) {
+    markCooldown(failed_hw_name_, std::chrono::steady_clock::now() + hardware_cooldown);
+    std::fprintf(stderr, "capture: hardware recovery failed (%s); staying on software\n",
+                 probe_error.empty() ? "unknown error" : probe_error.c_str());
+    return false;
+  }
+  encoder_ = std::move(hw);
+  state_ = EncoderState::hardware_active;
+  healthy_hw_frames_ = 0;
+  hw_recovered_once_ = false;
+  budget_count_ = 0;
+  budget_index_ = 0;
+  budget_miss_total_ = 0;
+  budget_misses_.fill(false);
+  std::fprintf(stderr, "capture: recovered hardware encoder %s after software fallback\n",
+               encoder_->name().c_str());
+  return true;
+}
+
 EncoderDecision EncoderController::publishHardwareFrame(uint64_t encode_ns) {
-  const uint64_t frame_budget_ns = (1000000000ull * 9) / (10ull * std::max(1u, config_.fps));
+  const uint64_t frame_budget_ns = budgetNanos(config_.fps);
   const bool missed = encode_ns > frame_budget_ns;
   if (missed) {
     healthy_hw_frames_ = 0;
@@ -402,6 +433,7 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
           if (!plid.empty()) profile_level_id_ = plid;
         }
         consecutive_sw_failures_ = 0;
+        if (tryRecoverHardware()) return {EncoderAction::recover_idr, false, "hardware recovered"};
         return {EncoderAction::publish, false, {}};
       }
       if (result.status == EncodeStatus::dropped && !forced_idr) {

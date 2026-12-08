@@ -243,8 +243,20 @@ int main() {
     auto config = baseConfig();
     config.fps = 240;
     ctrl.open(config, {});
-    const auto on_budget = encodedFrame(3'750'000);
-    const auto slow = encodedFrame(3'750'001);
+    const auto budget = EncoderController::budgetNanos(240);
+    const auto on_budget = encodedFrame(budget);
+    const auto slow = encodedFrame(budget + 1);
+    // One full frame time stays inside the headroom: marginal overshoot must not degrade the lane.
+    {
+      EncoderController headroom(fakeHardware());
+      headroom.open(baseConfig(), {});
+      const auto marginal = encodedFrame(EncoderController::budgetNanos(60) - 5'000'000);
+      for (unsigned i = 0; i < 3 * EncoderController::budget_window_frames; ++i) {
+        const auto decision = headroom.evaluate(marginal, false);
+        assert(decision.action == EncoderAction::publish && !decision.switched_to_software);
+        assert(headroom.state() == EncoderState::hardware_active);
+      }
+    }
     const auto publish_on_hardware = [&](const EncodeResult& result) {
       const auto decision = ctrl.evaluate(result, false);
       assert(decision.action == EncoderAction::publish && !decision.switched_to_software);
