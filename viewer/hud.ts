@@ -47,6 +47,19 @@ export function codecLabel(codec: string | undefined | null): string {
   return CODEC_NAMES[codec.trim().toLowerCase()] ?? codec;
 }
 
+const BACKEND_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  macos: 'macOS',
+  windows: 'Windows',
+  x11: 'Linux (X11)',
+  wayland: 'Linux (Wayland)',
+});
+
+/** Names the desktop the engine drives, as reported by /capabilities "backend". */
+export function backendLabel(backend: string | undefined | null): string {
+  if (!backend) return 'unknown';
+  return BACKEND_NAMES[backend] ?? backend;
+}
+
 /** Renders one millisecond figure, or em dashes while it is still being measured. */
 function ms(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return '—';

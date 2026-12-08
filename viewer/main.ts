@@ -12,7 +12,7 @@ import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
   type TargetOS,
 } from './platform.js';
-import { hudRows } from './hud.js';
+import { backendLabel, codecLabel, hudRows } from './hud.js';
 
 declare const __RELAY_AUDIO_WORKLET__: string;
 
@@ -173,11 +173,11 @@ function retireTokenUi(): void {
   proxied = true;
   accessToken = '';
   const input = document.querySelector('#access-token') as HTMLInputElement | null;
+  const label = document.querySelector('#token-label') as HTMLElement | null;
+  if (label) label.hidden = true;
   if (!input) return;
   input.value = '';
   input.hidden = true;
-  const label = input.previousElementSibling as HTMLElement | null;
-  if (label && label.tagName === 'LABEL') label.hidden = true;
 }
 type ClipboardSync =
   | { state: 'idle' }
@@ -688,6 +688,10 @@ let rtcBridge: RtcBridge | null = null;
 let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
+/** True when desk serves this page: it owns the device credential, so the page must not ask for one. */
+let deskManaged = false;
+/** Desktop the engine drives, reported by /capabilities: macos, windows, x11 or wayland. */
+let hostBackend = '';
 /** Diagnosis of the last failed WebRTC probe, so a timeout can name its own cause. */
 let lastProbe: Record<string, unknown> | null = null;
 let retryProbeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -749,7 +753,12 @@ function bridgeConfig(): Promise<RtcConfig | null> {
         const health = await fetch('/__rtc/healthz', {
           cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(2000),
         });
-        if (health.ok) rtcBridge = { base: '/__rtc', codec: hostCodec === 'hevc' ? 'hevc' : 'h264' };
+        if (health.ok) {
+          // Only desk answers on /__rtc, which also means desk owns the device credential.
+          deskManaged = true;
+          retireTokenUi();
+          rtcBridge = { base: '/__rtc', codec: hostCodec === 'hevc' ? 'hevc' : 'h264' };
+        }
       } catch { /* no bridge: keep the WebSocket stream */ }
       if (!rtcBridge) return null;
       try {
@@ -2131,6 +2140,44 @@ let hudTimer: any, hudGeneration = 0, metricsRequest: AbortController | null, co
 function transportLabel(): string {
   return isRtcActive() ? 'WebRTC' : 'WS';
 }
+/** Describes the remote node with facts the viewer actually knows, instead of asking for a secret. */
+function nodeStatusRows(): Array<{ label: string; value: string; warn?: boolean }> {
+  const rows: Array<{ label: string; value: string; warn?: boolean }> = [];
+  rows.push({ label: 'Node', value: backendLabel(hostBackend) });
+  const live = isRtcActive();
+  const width = live ? video.videoWidth || rtcWidth || canvas.width : canvas.width;
+  const height = live ? video.videoHeight || rtcHeight || canvas.height : canvas.height;
+  rows.push({ label: 'Screen', value: width && height ? `${width}×${height}${configuredFps ? ` @ ${configuredFps} fps` : ''}` : 'waiting for the first frame' });
+  rows.push({ label: 'Codec', value: codecLabel(hostCodec) || '—' });
+  rows.push({ label: 'Encoder', value: activeEncoder || '—' });
+  const note = transportNote();
+  rows.push(note ? { label: 'Link', value: transportLabel(), warn: true } : { label: 'Link', value: transportLabel() });
+  if (note) rows.push({ label: 'Why', value: note, warn: true });
+  return rows;
+}
+/** Paints the node status block inside the connection panel. */
+function renderNodeStatus(extra?: { label: string; value: string; warn?: boolean }) {
+  const host = document.querySelector('#node-status');
+  if (!host) return;
+  const rows = nodeStatusRows();
+  if (extra) rows.push(extra);
+  if (typeof document.createElement !== 'function' || !host.replaceChildren) {
+    host.textContent = rows.map((r) => `${r.label}: ${r.value}`).join('\n');
+    return;
+  }
+  host.replaceChildren(...rows.map((row) => {
+    const line = document.createElement('div');
+    line.className = row.warn ? 'row warn' : 'row';
+    const key = document.createElement('span');
+    key.className = 'k';
+    key.textContent = row.label;
+    const value = document.createElement('span');
+    value.className = 'v';
+    value.textContent = row.value;
+    line.append(key, value);
+    return line;
+  }));
+}
 /** Explains a WebSocket-only picture, so a degraded link is never silent. */
 function transportNote(): string {
   if (isRtcActive()) return '';
@@ -2194,6 +2241,8 @@ function loadCapabilities() {
       if (lane) hostPipeline = { captureMs: Number(lane.capture_ms) || 0, encodeMs: (Number(lane.convert_ms) || 0) + (Number(lane.encode_ms) || 0) };
       if (Number.isFinite(data?.fps) && data.fps > 0) configuredFps = data.fps;
       if (typeof data?.encoder === 'string') activeEncoder = data.encoder;
+      if (typeof data?.backend === 'string') hostBackend = data.backend;
+      if (!panels.connection.hidden) renderNodeStatus();
       if (typeof data?.transfer_tier === 'string' || typeof data?.transfer_tier === 'number') activeTransferTier = data.transfer_tier;
       clipboardAvailable = data?.clipboard === true;
       rtcOffered = data?.rtc === true;
@@ -2289,11 +2338,24 @@ function checkAccess(current: number) {
     .then((response) => {
       if (response.status !== 401 || current !== epoch || proxied) return;
       clearTimeout(retryTimer);
-      setStatus(accessToken ? 'Access token rejected' : 'Access token required');
       setExpanded(true);
       showPanel('connection', true);
+      if (deskManaged) {
+        // The device credential belongs to desk; a person cannot supply it and must not
+        // be asked. Report the node state and how to restore the session instead.
+        setStatus('Session ended · sign in to desk again');
+        renderNodeStatus({ label: 'Action', value: 'reload after signing in to desk', warn: true });
+        return;
+      }
+      // Standalone engine: nobody else holds the credential, so the page is the only
+      // place it can come from. desk-managed pages returned above.
+      setStatus(accessToken ? 'Access token rejected' : 'Access token required');
       const tokenInput = document.querySelector('#access-token') as HTMLInputElement | null;
-      if (tokenInput && !tokenInput.hidden) tokenInput.focus();
+      const tokenLabel = document.querySelector('#token-label') as HTMLElement | null;
+      if (tokenInput) tokenInput.hidden = false;
+      if (tokenLabel) tokenLabel.hidden = false;
+      renderNodeStatus({ label: 'Access', value: 'device token required', warn: true });
+      if (tokenInput) tokenInput.focus();
     })
     .catch(() => {});
 }
@@ -2466,7 +2528,10 @@ const toolbarActions: Record<string, (button: Element) => void> = {
   clipboard: () => showPanel('clipboard'),
   keys: () => showPanel('keys'),
   audio: () => showPanel('audio'),
-  connection: () => showPanel('connection'),
+  connection: () => {
+    renderNodeStatus();
+    showPanel('connection');
+  },
   screenshot: () => (isRtcActive() && video.videoWidth ? saveRtcScreenshot() : saveScreenshot(canvas)),
   control: () => setViewOnly(!viewOnly),
   stats: (button) => {

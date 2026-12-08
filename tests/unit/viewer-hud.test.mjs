@@ -1,11 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codecLabel, hudRows } from '../../viewer/hud.ts';
+import { backendLabel, codecLabel, hudRows } from '../../viewer/hud.ts';
 
 const base = {
   transport: 'WebSocket', width: 3840, height: 2160, hostFps: 60,
   drawnFps: 38.4, mbps: 0.33, metrics: 'Cgroup CPU (one core): 12.5% · Cgroup RAM: 30.1 MiB',
 };
+
+test('backend identifiers become readable desktop names', () => {
+  assert.equal(backendLabel('macos'), 'macOS');
+  assert.equal(backendLabel('windows'), 'Windows');
+  assert.equal(backendLabel('x11'), 'Linux (X11)');
+  assert.equal(backendLabel('wayland'), 'Linux (Wayland)');
+  assert.equal(backendLabel(''), 'unknown');
+  assert.equal(backendLabel(undefined), 'unknown');
+  assert.equal(backendLabel('happyland'), 'happyland');
+});
 
 test('codec identifiers become recognisable codec names', () => {
   assert.equal(codecLabel('hevc'), 'HEVC');

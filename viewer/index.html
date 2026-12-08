@@ -49,6 +49,14 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 #hud .k{color:#8b949e}
 #hud .v{color:#e6edf3}
 #hud .row.warn .v{color:#f0b429}
+#connection-panel{display:grid;grid-template-columns:1fr auto;align-items:start;gap:10px 14px;padding:10px 12px}
+#connection-panel #node-status{grid-column:1/-1}
+#connection-panel #reconnect{grid-column:2;align-self:end}
+#node-status{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+#node-status .row{display:contents}
+#node-status .k{color:#8b949e}
+#node-status .v{color:#e6edf3}
+#node-status .row.warn .v{color:#f0b429}
 .mic-indicator{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:999px;color:#ededed;
   font:600 11px/1 system-ui,sans-serif;white-space:nowrap}
 .mic-dot{position:relative;flex:none;width:8px;height:8px;border-radius:50%;background:#a1a1a1}
@@ -166,8 +174,9 @@ input[type=checkbox]{accent-color:#3b82f6}
     <button type="button" data-scale="sharp" aria-pressed="false">Sharp pixels</button>
   </div>
   <form id="connection-panel" class="panel" hidden>
-    <label for="access-token">Access token</label>
-    <input id="access-token" type="password" autocomplete="off" spellcheck="false">
+    <div id="node-status" role="group" aria-label="Session status"></div>
+    <label id="token-label" for="access-token" hidden>Access token</label>
+    <input id="access-token" type="password" autocomplete="off" spellcheck="false" hidden>
     <button id="reconnect" type="submit">Reconnect</button>
   </form>
 </nav>
