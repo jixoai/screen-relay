@@ -8,6 +8,10 @@ import {
   type AudioEffect, type AudioEvent, type AudioModel, type AudioSettings, type Codec, type MicConstraints, type TrackMask,
 } from './audio-state.js';
 import { LatencyMeter, clockSync, formatLatency, type ClockSync, type HostPipeline } from './latency.js';
+import {
+  defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
+  type TargetOS,
+} from './platform.js';
 
 declare const __RELAY_AUDIO_WORKLET__: string;
 
@@ -112,8 +116,12 @@ const CLOCK_JUMP_MS = 500;
 type Sample = { time: number; offset: number; late: number };
 let samples: Sample[] = [], lows: Sample[] = [], holdMs = 0;
 let lastPresentAt = -1, rafIntervalMs = 0, lastCaptureTimestamp = -1, captureIntervalMs = 0;
+const storedMeta = stored('relay.metaCtrl');
 let buttons = 0, modifiers = 0, x = 0, y = 0, viewOnly = access === 'watch', capsLock = false,
-  metaAsCtrl = stored('relay.metaCtrl') === null ? macos() : stored('relay.metaCtrl') === '1';
+  /** True when Meta and Control swap on the way to the remote desktop. A stored choice wins; otherwise the target desktop decides. */
+  metaAsCtrl = storedMeta === null ? macos() : storedMeta === '1';
+/** The desktop the stream controls, from /capabilities. Unknown until the first successful read, which keeps the original behavior. */
+let targetOS: TargetOS = 'unknown';
 const pending = new Map(), decoded: any[] = [], held = new Set<number>(), latched = new Map<number, Element>();
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 
@@ -126,9 +134,8 @@ function macos(): boolean {
   const platform = (globalThis as any).navigator?.userAgentData?.platform || (globalThis as any).navigator?.platform || '';
   return platform === 'macOS' || platform === 'MacIntel';
 }
-const SWAP_META_CONTROL: Record<number, number> = { 224: 227, 227: 224, 228: 231, 231: 228 };
 function mapKey(code: number): number {
-  return metaAsCtrl ? SWAP_META_CONTROL[code] ?? code : code;
+  return mapModifierKey(code, metaAsCtrl);
 }
 
 function setModifier(code: number, down: boolean) {
@@ -2043,6 +2050,7 @@ function loadCapabilities() {
       if (typeof data?.transfer_tier === 'string' || typeof data?.transfer_tier === 'number') activeTransferTier = data.transfer_tier;
       clipboardAvailable = data?.clipboard === true;
       rtcOffered = data?.rtc === true;
+      applyTarget(targetOSFromBackend(data?.backend));
       applyControl();
       maybeProbeRtc();
     })
@@ -2186,8 +2194,13 @@ function watchDpr() {
 }
 window.addEventListener('resize', watchDpr);
 const metaButton = document.querySelector('#meta-ctrl')!;
+/** Names the Meta key the way the target desktop does and records the current swap state. */
 function applyMeta() {
+  const label = metaToggleLabel(targetOS);
+  metaButton.textContent = label;
   metaButton.setAttribute('aria-pressed', String(metaAsCtrl));
+  metaButton.setAttribute('aria-label', `Swap Meta and Control keys (${label})`);
+  metaButton.setAttribute('title', label);
 }
 function toggleMeta() {
   release();
@@ -2203,6 +2216,31 @@ const toolbar = document.querySelector('#toolbar')!,
 panels.scale = document.querySelector('#scale-panel') as HTMLElement;
 panels.clipboard = document.querySelector('#clipboard-panel') as HTMLElement;
 panels.audio = document.querySelector('#audio-panel') as HTMLElement;
+/** Relabels the keys panel for the target desktop; unknown keeps the static labels the page ships with. */
+function applyShortcutLabels() {
+  const buttons = panels.keys.querySelectorAll?.('[data-hold],[data-keys]');
+  if (!buttons) return;
+  for (const button of buttons) {
+    const element = button as HTMLElement;
+    const hold = element.dataset.hold;
+    const combination = hold ? [hold] : (element.dataset.keys ?? '').split('+').filter(Boolean);
+    if (!combination.length) continue;
+    const label = shortcutLabel(targetOS, combination);
+    element.textContent = label;
+    element.setAttribute('title', label);
+    element.setAttribute('aria-label', hold ? `Hold ${label}` : label);
+  }
+}
+/**
+ * Adopts the desktop /capabilities reports: rewrites the shortcut hints and, unless
+ * the user stored a choice, infers the Meta/Control swap. Unknown leaves both alone.
+ */
+function applyTarget(next: TargetOS) {
+  targetOS = next;
+  if (next !== 'unknown' && stored('relay.metaCtrl') === null) metaAsCtrl = defaultMetaAsCtrl(macos(), next);
+  applyMeta();
+  applyShortcutLabels();
+}
 function showPanel(name: string | null, open = panels[name!]?.hidden) {
   for (const [key, panel] of Object.entries(panels)) {
     panel.hidden = !(key === name && open);

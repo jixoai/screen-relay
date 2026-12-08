@@ -532,6 +532,19 @@ test('toolbar keys bypass the physical keyboard mapping', () => {
   ]);
 });
 
+test('the target desktop from /capabilities drives the shortcut mapping and labels', async () => {
+  const app = viewer({
+    navigator: { platform: 'MacIntel' },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ backend: 'windows' }) }),
+  });
+  takeControl(app);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.document.querySelector('#meta-ctrl').textContent, 'Swap Win/Ctrl');
+  key(app, 'keydown', 'ControlLeft');
+  key(app, 'keyup', 'ControlLeft');
+  assert.deepEqual(inputBytes(app), [[1, 227], [2, 227]]);
+});
+
 test('macOS Caps Lock keydown and keyup each toggle the remote once', () => {
   const app = viewer();
   takeControl(app);

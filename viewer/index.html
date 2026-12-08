@@ -71,6 +71,24 @@ input[type=checkbox]{accent-color:#3b82f6}
   -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);box-shadow:0 8px 24px rgba(0,0,0,.45);color:#ededed;
   font:600 12px/1 system-ui,sans-serif;cursor:pointer;pointer-events:auto}
 .pill:hover{background:rgba(255,255,255,.14)}
+/* Phones: the bar wraps onto extra rows instead of overflowing sideways, and every control keeps a 40x40 touch target. */
+@media (max-width:560px){
+  #toolbar{left:8px;right:8px;transform:none;align-items:stretch;max-width:calc(100vw - 16px)}
+  .bar{flex-wrap:wrap;justify-content:center;padding:4px;border-radius:18px;max-width:100%}
+  #toolbar-actions{flex:1 1 100%;flex-wrap:wrap;justify-content:center;min-width:0}
+  #status{flex:1 1 100%;min-width:0;max-width:100%;padding:4px 2px 0;text-align:center}
+  .bar button{width:40px;height:40px}
+  .divider{display:none}
+  .panel{max-width:100%;flex-wrap:wrap;justify-content:center}
+  .panel button{min-width:40px;min-height:40px;padding:8px 12px}
+  #keys-panel{max-width:100%}
+  .audio-panel{width:100%}
+  .audio-panel label{min-height:40px}
+  .audio-panel select{min-height:40px}
+  #audio-volume{height:40px}
+  #access-token{flex:1 1 100%;width:100%;min-height:40px}
+  .pill{min-height:40px;padding:10px 16px}
+}
 </style>
 </head>
 <body>
