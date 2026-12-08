@@ -54,6 +54,24 @@ const BACKEND_NAMES: Readonly<Record<string, string>> = Object.freeze({
   wayland: 'Linux (Wayland)',
 });
 
+/** True when a hostname is the machine itself or on its own network. */
+export function isLocalHostname(host: string): boolean {
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+    || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    || host.endsWith('.local');
+}
+
+/**
+ * Whether a bridge that only knows its own private addresses could still be reached.
+ *
+ * Host candidates on loopback and RFC 1918 addresses are useless to a browser on another
+ * network, so a remote page needs either a routable address or a TURN relay on the bridge.
+ */
+export function bridgeReachable(reach: { hasPublicAddress: boolean; hasTurn: boolean } | null, host: string): boolean {
+  if (!reach || isLocalHostname(host)) return true;
+  return reach.hasPublicAddress || reach.hasTurn;
+}
+
 /** Names the desktop the engine drives, as reported by /capabilities "backend". */
 export function backendLabel(backend: string | undefined | null): string {
   if (!backend) return 'unknown';

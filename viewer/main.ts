@@ -12,7 +12,7 @@ import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
   type TargetOS,
 } from './platform.js';
-import { backendLabel, codecLabel, hudRows } from './hud.js';
+import { backendLabel, bridgeReachable, codecLabel, hudRows } from './hud.js';
 
 declare const __RELAY_AUDIO_WORKLET__: string;
 
@@ -740,6 +740,8 @@ let rtcBridge: RtcBridge | null = null;
 let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
+/** What the bridge can offer a remote peer: a routable address or a TURN relay. */
+let bridgeReach: { hasPublicAddress: boolean; hasTurn: boolean } | null = null;
 /** True when desk serves this page: it owns the device credential, so the page must not ask for one. */
 let deskManaged = false;
 /** Desktop the engine drives, reported by /capabilities: macos, windows, x11 or wayland. */
@@ -810,6 +812,11 @@ function bridgeConfig(): Promise<RtcConfig | null> {
           deskManaged = true;
           retireTokenUi();
           rtcBridge = { base: '/__rtc', codec: hostCodec === 'hevc' ? 'hevc' : 'h264' };
+          const reach = await health.json().catch(() => null);
+          bridgeReach = {
+            hasPublicAddress: reach?.hasPublicAddress === true,
+            hasTurn: reach?.hasTurn === true,
+          };
         }
       } catch { /* no bridge: keep the WebSocket stream */ }
       if (!rtcBridge) return null;
@@ -1165,6 +1172,11 @@ async function openRtc(current: number) {
 /** Upgrades are retried a few times: a stream restart during signalling is transient. */
 const RTC_PROBE_ATTEMPTS = 4;
 let probeAttempts = 0;
+/** A bridge with only private host candidates cannot be reached from the internet, so a
+ * remote page would spend ten seconds learning what the bridge already knows. */
+function bridgeCanReachThisPage(): boolean {
+  return bridgeReachable(bridgeReach, location.hostname);
+}
 function canProbeRtc(): boolean {
   return transportMode === 'auto' && !fellBackToWs && probeAttempts < RTC_PROBE_ATTEMPTS;
 }
@@ -1273,6 +1285,12 @@ function tryCutOver(attempt: RtcProbeSession) {
 async function probeRtcUpgrade() {
   if (!canProbeRtc() || probe || !rtcOffered) return;
   if (transport.state !== 'ws-live' || transport.rtcProbe !== 'idle') return;
+  if (!bridgeCanReachThisPage()) {
+    // Say why instead of leaving a mystery timeout in the panel.
+    probeNote = 'WebRTC needs a TURN relay for remote access; the relayed stream is in use';
+    transport = { state: 'ws-live', rtcProbe: 'unavailable' };
+    return;
+  }
   probeAttempted = true;
   probeAttempts++;
   transport = { state: 'ws-live', rtcProbe: 'probing' };

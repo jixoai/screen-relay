@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { backendLabel, codecLabel, hudRows } from '../../viewer/hud.ts';
+import { backendLabel, bridgeReachable, codecLabel, hudRows, isLocalHostname } from '../../viewer/hud.ts';
 
 const base = {
   transport: 'WebSocket', width: 3840, height: 2160, hostFps: 60,
@@ -15,6 +15,26 @@ test('backend identifiers become readable desktop names', () => {
   assert.equal(backendLabel(''), 'unknown');
   assert.equal(backendLabel(undefined), 'unknown');
   assert.equal(backendLabel('happyland'), 'happyland');
+});
+
+test('a bridge with only private candidates is skipped for remote pages', () => {
+  const local = { hasPublicAddress: false, hasTurn: false };
+  assert.equal(bridgeReachable(local, 'localhost'), true);
+  assert.equal(bridgeReachable(local, '127.0.0.1'), true);
+  assert.equal(bridgeReachable(local, '192.168.31.50'), true);
+  assert.equal(bridgeReachable(local, 'kzf-mac.local'), true);
+  assert.equal(bridgeReachable(local, 'kzf.desk.fde2e.com'), false);
+  assert.equal(bridgeReachable({ hasPublicAddress: true, hasTurn: false }, 'kzf.desk.fde2e.com'), true);
+  assert.equal(bridgeReachable({ hasPublicAddress: false, hasTurn: true }, 'kzf.desk.fde2e.com'), true);
+  assert.equal(bridgeReachable(null, 'kzf.desk.fde2e.com'), true);
+});
+
+test('private ranges are recognised without catching lookalike public hosts', () => {
+  assert.equal(isLocalHostname('10.1.2.3'), true);
+  assert.equal(isLocalHostname('172.16.0.1'), true);
+  assert.equal(isLocalHostname('172.31.255.254'), true);
+  assert.equal(isLocalHostname('172.32.0.1'), false);
+  assert.equal(isLocalHostname('100.64.0.1'), false);
 });
 
 test('codec identifiers become recognisable codec names', () => {

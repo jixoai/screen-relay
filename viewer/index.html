@@ -44,6 +44,10 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.75;strok
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
 #stats{position:fixed;left:8px;bottom:8px;z-index:2;padding:6px 9px;border-radius:6px;background:rgba(12,12,12,.82);
   color:#d4d4d4;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none}
+/* The readout must not swallow clicks meant for the desktop, but its buttons must still work. */
+#hud{pointer-events:none}
+.hud-actions{pointer-events:auto}
+.hud-actions button{pointer-events:auto;cursor:pointer}
 #hud{display:grid;grid-template-columns:auto auto;gap:1px 12px}
 #hud .row{display:contents}
 #hud .k{color:#8b949e}
