@@ -7,6 +7,7 @@ import {
   audible, audioView, effectiveSettings, initialAudio, micOpen, micSending, reduceAudio,
   type AudioEffect, type AudioEvent, type AudioModel, type AudioSettings, type Codec, type MicConstraints, type TrackMask,
 } from './audio-state.js';
+import { LatencyMeter, clockSync, formatLatency, type ClockSync, type HostPipeline } from './latency.js';
 
 declare const __RELAY_AUDIO_WORKLET__: string;
 
@@ -86,6 +87,12 @@ function receiveCursor({ generation: gen, width, height, hotX, hotY, pixels }: E
 const stats = ((window as any).nativeStats = {
   received: 0, drawn: 0, superseded: 0, holdMs: 0, bytes: 0, decodeerrors: 0, outstanding: 0, pendingBytes: 0, pendingHighWater: 0,
 });
+/** Recent host and viewer frame timings, shown in the HUD. */
+const latency = new LatencyMeter();
+/** Host capture and encode cost, from the lane statistics in /capabilities. */
+let hostPipeline: HostPipeline = { captureMs: 0, encodeMs: 0 };
+/** Viewer clock mapped onto the host clock, refreshed with each /capabilities read. */
+let clockOffset: ClockSync | null = null;
 let reconnectMode: 'automatic' | 'grant-ended' = 'automatic';
 let socket: WebSocket, decoder: VideoDecoder, decoderReady: Promise<void> | undefined, retryTimer: any, deadline: any, frameHandle = 0, drawnThisFrame = false, transportBroken = false;
 let generation = 0, sequence = 0, lastTimestamp = -1, ready = false, retry = 0, epoch = 0, takeRequested = false;
@@ -445,6 +452,8 @@ function reset() {
   backlogSince = null;
   lastCatchUp = -Infinity;
   samples = []; lows = []; holdMs = stats.holdMs = 0;
+  latency.reset();
+  clockOffset = null;
   lastPresentAt = -1; rafIntervalMs = 0;
   lastCaptureTimestamp = -1; captureIntervalMs = 0;
   pending.clear();
@@ -543,6 +552,7 @@ function draw(item: any): boolean {
   try {
     if (item.gen !== generation) throw new Error('Stale decoded frame');
     ctx.drawImage(item.frame, 0, 0, canvas.width, canvas.height);
+    latency.painted(item.timestamp, performance.now(), hostPipeline, clockOffset);
   } catch (error: any) {
     item.frame.close();
     fail(`Draw failed: ${error.message}`);
@@ -1760,6 +1770,7 @@ function openWs(current: number, requestedPath?: string) {
       stats.received++;
       stats.bytes += data.byteLength;
       const arrived = performance.now();
+      latency.arrived(timestamp, arrived);
       pending.set(timestamp, { gen, seq, bytes: data.byteLength, arrived, timestamp, base: observeArrival(timestamp, arrived) });
       stats.outstanding = pending.size;
       stats.pendingBytes += data.byteLength;
@@ -1777,6 +1788,7 @@ function openWs(current: number, requestedPath?: string) {
             let retained = false;
             try {
               if (current !== epoch || decoder !== instance) return;
+              latency.decoded(frame.timestamp, performance.now());
               const item = pending.get(frame.timestamp);
               if (!item || item.gen !== generation) {
                 throw new Error('Unexpected decoded frame');
@@ -1828,6 +1840,7 @@ function openWs(current: number, requestedPath?: string) {
       if (ready) await ready;
       if (current !== epoch || !decoder) return;
       try {
+        latency.submitted(timestamp, performance.now());
         decoder.decode(
           new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp, data }),
         );
@@ -2013,13 +2026,18 @@ function hudText(fps: number, mbps: number, metrics: string) {
   const height = live ? video.videoHeight || rtcHeight || canvas.height : canvas.height;
   const encoder = [activeEncoder, activeTransferTier === null ? '' : `tier ${activeTransferTier}`].filter(Boolean).join(' · ');
   const stream = `Stream ${width}x${height}${configuredFps ? ` @ ${configuredFps} fps` : ''}${encoder ? ` · ${encoder}` : ''} · ${transportLabel()}`;
-  return `${stream} · Drawn FPS: ${fps.toFixed(1)} · Stream Mbps: ${mbps.toFixed(2)} · ${metrics}`;
+  return `${stream} · Drawn FPS: ${fps.toFixed(1)} · Stream Mbps: ${mbps.toFixed(2)} · ${metrics}\n${formatLatency(latency.report())}`;
 }
 function loadCapabilities() {
   if (access !== 'owner') return;
+  const sentAt = performance.now();
   fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
     .then((response) => (response.ok ? response.json() : null))
     .then((data) => {
+      const receivedAt = performance.now();
+      if (Number.isFinite(data?.clock_us)) clockOffset = clockSync(data.clock_us, sentAt, receivedAt);
+      const lane = Array.isArray(data?.lanes) ? data.lanes[0] : null;
+      if (lane) hostPipeline = { captureMs: Number(lane.capture_ms) || 0, encodeMs: (Number(lane.convert_ms) || 0) + (Number(lane.encode_ms) || 0) };
       if (Number.isFinite(data?.fps) && data.fps > 0) configuredFps = data.fps;
       if (typeof data?.encoder === 'string') activeEncoder = data.encoder;
       if (typeof data?.transfer_tier === 'string' || typeof data?.transfer_tier === 'number') activeTransferTier = data.transfer_tier;
