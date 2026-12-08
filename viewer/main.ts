@@ -959,7 +959,18 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
     method: 'POST', cache: 'no-store', redirect: 'error', body: peer.localDescription!.sdp,
     headers: { 'content-type': 'application/sdp', ...authHeaders() }, signal: AbortSignal.timeout(10000),
   });
-  if (!answer.ok) throw new Error((await answer.json().catch(() => null))?.error ?? `HTTP ${answer.status}`);
+  if (!answer.ok) {
+    // The bridge explains itself in the body (http.Error writes plain text, the engine may
+    // write JSON). Reporting only the status code turns "why" into a dead end.
+    const detail = (await answer.text().catch(() => '')).trim();
+    let message = '';
+    try {
+      message = (JSON.parse(detail) as { error?: string })?.error ?? '';
+    } catch {
+      message = detail;
+    }
+    throw new Error(message ? `HTTP ${answer.status}: ${message.slice(0, 300)}` : `HTTP ${answer.status}`);
+  }
   const locationHeader = answer.headers.get('location');
   const session = locationHeader ? new URL(locationHeader, location.href).href : rtcBridge ? `${rtcBridge.base}/session` : '/rtc/session';
   try {
@@ -1179,6 +1190,23 @@ function abandonProbe(reason: string) {
     connectionState: attempt.pc?.connectionState ?? null,
     iceState: attempt.pc?.iceConnectionState ?? null,
   };
+  // Whether packets arrived at all separates a transport problem from a decode problem,
+  // which the connection state alone cannot do.
+  void attempt.pc?.getStats().then((reports) => {
+    reports.forEach((report: any) => {
+      if (report.type !== 'inbound-rtp' || report.kind !== 'video' || !lastProbe) return;
+      Object.assign(lastProbe, {
+        packetsReceived: report.packetsReceived,
+        bytesReceived: report.bytesReceived,
+        framesReceived: report.framesReceived,
+        framesDecoded: report.framesDecoded,
+        framesDropped: report.framesDropped,
+        packetsLost: report.packetsLost,
+        codecId: report.codecId,
+        ssrc: report.ssrc,
+      });
+    });
+  }).catch(() => {});
   clearTimeout(attempt.timer);
   if (attempt.pc) {
     attempt.pc.onconnectionstatechange = null;
@@ -1268,6 +1296,11 @@ async function probeRtcUpgrade() {
       if (e.track.kind === 'audio') { attachRtcAudio(peer, e.track); return; }
       attempt.attached = true;
       video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+      // Assigning srcObject does not reliably start a hidden element, and a probe that never
+      // fires 'playing' is discarded even while frames decode. Start it and take the first
+      // presented frame as the readiness signal.
+      try { void video.play?.()?.catch(() => {}); } catch { /* autoplay policy */ }
+      watchProbeFrames(attempt);
     };
     peer.onconnectionstatechange = () => {
       if (probe !== attempt) return;
@@ -1282,6 +1315,30 @@ async function probeRtcUpgrade() {
   } catch (error: any) {
     if (probe === attempt) abandonProbe(error.message);
   }
+}
+/** Marks the probing peer as presenting as soon as one of its frames actually reaches the screen. */
+function watchProbeFrames(attempt: RtcProbeSession) {
+  if (attempt.done || probe !== attempt) return;
+  if (presentsFrames()) {
+    (video as any).requestVideoFrameCallback(() => {
+      if (probe !== attempt || attempt.done) return;
+      attempt.presenting = true;
+      tryCutOver(attempt);
+    });
+    return;
+  }
+  // Without frame callbacks, a decoded-frame counter is the next best evidence.
+  const deadline = performance.now() + 1500;
+  const poll = () => {
+    if (probe !== attempt || attempt.done) return;
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      attempt.presenting = true;
+      tryCutOver(attempt);
+      return;
+    }
+    if (performance.now() < deadline) setTimeout(poll, 100);
+  };
+  setTimeout(poll, 100);
 }
 video.addEventListener('playing', () => {
   const attempt = probe;
@@ -2729,7 +2786,9 @@ function replaceAccess(value: string, next: Access) {
   applyControl();
   connect();
 }
-(document.querySelector('#copy-diag') as HTMLElement | null)?.addEventListener('click', () => { void copyDiagnostics(); });
+for (const id of ['#copy-diag', '#copy-diag-hud']) {
+  (document.querySelector(id) as HTMLElement | null)?.addEventListener('click', () => { void copyDiagnostics(); });
+}
 panels.connection.addEventListener('submit', (e) => {
   e.preventDefault();
   const value = (document.querySelector('#access-token') as HTMLInputElement).value.trim();

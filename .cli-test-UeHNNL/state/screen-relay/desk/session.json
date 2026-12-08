@@ -1,0 +1,31 @@
+{
+  "name": "desk",
+  "state": "ready",
+  "supervisor": {
+    "pid": 69257,
+    "start": "1796745096000"
+  },
+  "logs": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/state/screen-relay/desk",
+  "port": 54099,
+  "components": {
+    "engine": {
+      "pid": 69815,
+      "start": "1796745113000"
+    }
+  },
+  "backend": "macos",
+  "xauthority": null,
+  "ownsDisplay": false,
+  "desktop": "none",
+  "environment": {
+    "XDG_CONFIG_HOME": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/session-config"
+  },
+  "resolution": "1x1",
+  "fps": 60,
+  "tokenFile": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/state/screen-relay/desk/token",
+  "bind": "127.0.0.1",
+  "localUrl": "http://127.0.0.1:54099",
+  "url": "http://127.0.0.1:54099",
+  "tlsCert": null,
+  "ready": 1796745114.471
+}

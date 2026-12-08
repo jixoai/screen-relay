@@ -1,0 +1,31 @@
+{
+  "name": "encode",
+  "state": "ready",
+  "supervisor": {
+    "pid": 69257,
+    "start": "1796745096000"
+  },
+  "logs": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/encode-session",
+  "port": 54290,
+  "components": {
+    "engine": {
+      "pid": 70692,
+      "start": "1796745136000"
+    }
+  },
+  "backend": "macos",
+  "xauthority": null,
+  "ownsDisplay": false,
+  "desktop": "none",
+  "environment": {
+    "XDG_CONFIG_HOME": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/encode-config"
+  },
+  "resolution": "1x1",
+  "fps": 60,
+  "tokenFile": "/Users/kzf/Development/GitHub/jixoai/screen-relay/.cli-test-UeHNNL/encode-session/token",
+  "bind": "127.0.0.1",
+  "localUrl": "http://127.0.0.1:54290",
+  "url": "http://127.0.0.1:54290",
+  "tlsCert": null,
+  "ready": 1796745137.464
+}

@@ -55,6 +55,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 #connection-panel #diag-text{grid-column:1/-1;width:100%;min-height:96px;resize:vertical;box-sizing:border-box;
   border:1px solid #30363d;border-radius:8px;background:#0d1117;color:#c9d1d9;padding:8px 10px;
   font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;overflow:auto}
+.hud-actions{display:flex;justify-content:flex-end;margin-top:8px}
 #node-status{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 /* A stale picture must never look actionable: gray it out and say why. */
 #stage.stale #screen,#stage.stale #video{filter:grayscale(1) brightness(.45) contrast(.9)}
@@ -120,7 +121,7 @@ input[type=checkbox]{accent-color:#3b82f6}
 <main id="stage"><canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input."></canvas><video id="video" autoplay muted playsinline tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input." hidden></video><audio id="audio" playsinline muted hidden></audio><div id="stale-overlay" role="alert" aria-live="assertive" hidden><span class="stale-dot" aria-hidden="true"></span><span id="stale-text">Disconnected · reconnecting</span><span class="stale-hint">Input is paused</span></div></main>
 <canvas id="cursor" width="1" height="1" aria-hidden="true" hidden></canvas>
 <textarea id="clipboard-sink" aria-hidden="true" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
-<div id="stats" hidden><div id="hud" role="group" aria-label="Stream statistics"></div></div>
+<div id="stats" hidden><div id="hud" role="group" aria-label="Stream statistics"></div><div class="hud-actions"><button type="button" id="copy-diag-hud">Copy diagnostics</button></div></div>
 <nav id="toolbar" aria-label="Viewer controls">
   <div class="bar">
     <button id="toolbar-toggle" type="button" aria-expanded="false" aria-controls="toolbar-actions" aria-label="Viewer controls"><span id="dot" class="dot"></span></button>
