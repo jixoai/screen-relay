@@ -53,6 +53,15 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 #connection-panel #node-status{grid-column:1/-1}
 #connection-panel #reconnect{grid-column:2;align-self:end}
 #node-status{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+/* A stale picture must never look actionable: gray it out and say why. */
+#stage.stale #screen,#stage.stale #video{filter:grayscale(1) brightness(.45) contrast(.9)}
+#stage.stale{cursor:not-allowed}
+#stale-overlay{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3;display:flex;align-items:center;
+  gap:10px;padding:12px 18px;border-radius:12px;background:rgba(16,16,16,.86);border:1px solid rgba(255,255,255,.1);
+  color:#e6edf3;font:500 13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;pointer-events:none;
+  backdrop-filter:contrast(.6) blur(6px)}
+#stale-overlay .stale-dot{width:9px;height:9px;border-radius:50%;background:#f85149;box-shadow:0 0 0 3px rgba(248,81,73,.18)}
+#stale-overlay .stale-hint{color:#8b949e;font-weight:400}
 #node-status .row{display:contents}
 #node-status .k{color:#8b949e}
 #node-status .v{color:#e6edf3}
@@ -105,7 +114,7 @@ input[type=checkbox]{accent-color:#3b82f6}
 </style>
 </head>
 <body>
-<main id="stage"><canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input."></canvas><video id="video" autoplay muted playsinline tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input." hidden></video><audio id="audio" playsinline muted hidden></audio></main>
+<main id="stage"><canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input."></canvas><video id="video" autoplay muted playsinline tabindex="0" aria-label="Remote desktop. Focus to send keyboard and pointer input." hidden></video><audio id="audio" playsinline muted hidden></audio><div id="stale-overlay" role="alert" aria-live="assertive" hidden><span class="stale-dot" aria-hidden="true"></span><span id="stale-text">Disconnected · reconnecting</span><span class="stale-hint">Input is paused</span></div></main>
 <canvas id="cursor" width="1" height="1" aria-hidden="true" hidden></canvas>
 <textarea id="clipboard-sink" aria-hidden="true" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 <div id="stats" hidden><div id="hud" role="group" aria-label="Stream statistics"></div></div>

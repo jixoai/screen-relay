@@ -2164,3 +2164,43 @@ test('an audio-only stream adopts the type 10 generation so type 7 clipboard not
   await settle();
   assert.deepEqual(written, ['audio-only-copy']);
 });
+
+test('a dropped stream grays the picture and closes input', async () => {
+  const app = viewer({ fetch: async (path) => path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, rtc: false, encoder: 'hevc' }) } : { ok: false, status: 404 } });
+  app.sockets[0].onopen();
+  app.frame(1);
+  await settle();
+  let stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.stale, false);
+  assert.equal(stats.inputOpen, true);
+  const overlay = app.document.querySelector('#stale-overlay');
+  assert.equal(overlay.hidden, true);
+
+  app.sockets[0].onclose({ code: 1006, reason: '' });
+  await settle();
+  stats = await app.context.window.__relayRtcStats();
+  assert.equal(stats.stale, true);
+  assert.equal(stats.inputOpen, false);
+  assert.equal(overlay.hidden, false);
+  assert.match(app.document.querySelector('#stale-text').textContent, /Disconnected/);
+});
+
+test('reconnecting alone never un-grays the picture that is still on screen', async () => {
+  const app = viewer({ fetch: async (path) => path === '/capabilities' ? { ok: true, json: async () => ({ fps: 60, rtc: false }) } : { ok: false, status: 404 } });
+  app.sockets[0].onopen();
+  app.frame(1);
+  await settle();
+  app.sockets[0].onclose({ code: 1006, reason: '' });
+  await settle();
+  assert.equal((await app.context.window.__relayRtcStats()).stale, true);
+
+  // Reconnecting alone must not un-gray the old frame: only a painted frame does.
+  app.sockets[0].onopen();
+  await settle();
+  assert.equal((await app.context.window.__relayRtcStats()).stale, true);
+
+  app.sockets.at(-1)?.onopen?.();
+  await settle();
+  assert.equal((await app.context.window.__relayRtcStats()).stale, true);
+  assert.equal(app.document.querySelector('#stale-overlay').hidden, false);
+});

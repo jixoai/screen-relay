@@ -101,6 +101,13 @@ let clockOffset: ClockSync | null = null;
 let reconnectMode: 'automatic' | 'grant-ended' = 'automatic';
 let socket: WebSocket, decoder: VideoDecoder, decoderReady: Promise<void> | undefined, retryTimer: any, deadline: any, frameHandle = 0, drawnThisFrame = false, transportBroken = false;
 let generation = 0, sequence = 0, lastTimestamp = -1, ready = false, retry = 0, epoch = 0, takeRequested = false;
+/**
+ * True while the picture on screen is not current. Input stays closed and the surface is
+ * grayed out, so nobody acts on a frame the host may already have left behind.
+ */
+let stale = false;
+/** When the last frame reached the screen, used to notice a stream that silently stopped. */
+let lastFrameAt = 0;
 let backlogSince: number | null = null, lastCatchUp = -Infinity;
 /** How far back the smallest arrival-minus-capture offset is searched, in ms. */
 const CLOCK_WINDOW_MS = 5000;
@@ -421,7 +428,50 @@ document.addEventListener('paste', (e) => {
 
 /** True while the transport carrying the stream can take input. */
 function inputOpen(): boolean {
+  if (stale) return false;
   return isRtcActive() ? channel?.readyState === 'open' : ready && socket?.readyState === WebSocket.OPEN;
+}
+/**
+ * Switches between a live and a stale picture.
+ *
+ * Entering stale releases every key first: a modifier held at the moment the link drops
+ * would otherwise stay latched on the host with no way to send the matching key-up.
+ */
+function setStale(next: boolean, reason?: string) {
+  if (stale === next) {
+    if (next && reason) {
+      const text = document.querySelector('#stale-text');
+      if (text) text.textContent = reason;
+    }
+    return;
+  }
+  if (next) release();
+  stale = next;
+  document.querySelector('#stage')?.classList.toggle('stale', next);
+  const overlay = document.querySelector('#stale-overlay') as HTMLElement | null;
+  if (overlay) overlay.hidden = !next;
+  const text = document.querySelector('#stale-text');
+  if (text) text.textContent = reason ?? 'Disconnected · reconnecting';
+  document.querySelector('#stage')?.setAttribute('aria-busy', String(next));
+}
+/** Marks the picture current and un-gray it; called from the actual paint path only. */
+function markFrameCurrent() {
+  lastFrameAt = performance.now();
+  if (stale) setStale(false);
+}
+/** Syncs the overlay with the current state once at boot; the markup ships it hidden. */
+function initStaleUi() {
+  const overlay = document.querySelector('#stale-overlay') as HTMLElement | null;
+  if (overlay) overlay.hidden = !stale;
+  document.querySelector('#stage')?.classList.toggle('stale', stale);
+}
+/** Notices a stream that stopped delivering without ever reporting an error. */
+const STALE_AFTER_MS = 2000;
+function watchStaleness() {
+  const now = performance.now();
+  if (!stale && ready && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
+    setStale(true, 'Stream stopped · reconnecting');
+  }
 }
 /** Sends one input record, with its button and modifier masks set, on the transport carrying the stream. */
 function transmit(record: InputEvent) {
@@ -500,6 +550,7 @@ function reset() {
 }
 function fail(message: string) {
   stats.decodeerrors++;
+  setStale(true, message);
   setStatus(message);
   const old = socket;
   reset();
@@ -589,6 +640,7 @@ function draw(item: any): boolean {
   }
   item.frame.close();
   stats.drawn++;
+  markFrameCurrent();
   const wasReady = ready;
   ready = true;
   if (!wasReady) renderCursor();
@@ -954,6 +1006,7 @@ function countPresentedFrames() {
     videoFrameHandle = 0;
     if (video.hidden || !isRtcActive()) return;
     stats.drawn++;
+    markFrameCurrent();
     countPresentedFrames();
   });
 }
@@ -1041,6 +1094,7 @@ function fallbackToWs(reason: string) {
 }
 /** Reports a WebRTC failure: hands over to WebSocket when the session allows it, otherwise shows the reason. */
 function failRtc(reason: string, fallback = rtcFallback) {
+  setStale(true, `WebRTC lost · ${reason}`);
   if (fallback) {
     fallbackToWs(reason);
     return;
@@ -1249,7 +1303,10 @@ window.addEventListener('pagehide', () => {
 });
 /** Snapshot of the peer connection, its video stats, and the selected candidate pair, for seeing which transport carries the stream. */
 async function rtcStatsSnapshot() {
-  const result: Record<string, unknown> = { connectionState: pc?.connectionState ?? 'closed', transportState: transport.state, transportMode, transport, probe: probeNote || null };
+  const result: Record<string, unknown> = {
+    connectionState: pc?.connectionState ?? 'closed', transportState: transport.state, transportMode, transport,
+    probe: probeNote || null, stale, inputOpen: inputOpen(),
+  };
   const reports = await pc?.getStats();
   reports?.forEach((report: any) => {
     if (report.type === 'inbound-rtp' && report.kind === 'video') {
@@ -1981,6 +2038,7 @@ function openWs(current: number, requestedPath?: string) {
     reset();
     resetAudioStream();
     dispatchAudio({ type: 'link', link: 'closed' });
+    setStale(true, e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY ? 'Control moved · reconnecting' : 'Disconnected · reconnecting');
     if (access !== 'owner' && e.code === 1008 && e.reason === 'grant ended') {
       reconnectMode = 'grant-ended';
       setStatus('Viewer link expired or was revoked');
@@ -2654,6 +2712,8 @@ if (new URLSearchParams(location.search).get('debug') === '1') {
 }
 (globalThis as any).__relayDebugNote = () => lastProbe;
 if (!document.hidden) startHud();
+initStaleUi();
+setInterval(watchStaleness, 500);
 applyScale();
 applyMeta();
 applyControl();
