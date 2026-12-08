@@ -45,6 +45,8 @@ struct CaptureSettings {
   uint64_t max_bitrate = 40000000;
   std::string encoder = "auto";
   std::string codec = "h264";
+  /** Concurrent lanes sharing the same hardware; the capture budget is divided across them. */
+  unsigned concurrent_lanes = 1;
 };
 
 /** Runs screen capture and H.264 encoding on a worker thread, publishing immutable frames to a callback. */

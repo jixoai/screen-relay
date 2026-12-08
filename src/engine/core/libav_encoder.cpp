@@ -55,7 +55,8 @@ constexpr Candidate candidates[] = {
 const std::vector<Candidate>& codecCandidates(VideoCodec codec) {
   static const std::vector<Candidate> h264(std::begin(candidates), std::end(candidates));
   static const std::vector<Candidate> hevc = {
-      {"libx265", AV_HWDEVICE_TYPE_NONE, false, "preset=ultrafast:repeat-headers=1:bframes=0", nullptr},
+      {"libx265", AV_HWDEVICE_TYPE_NONE, false,
+       "preset=ultrafast:tune=zerolatency:repeat-headers=1:bframes=0:rc-lookahead=0", nullptr},
   };
   static const std::vector<Candidate> av1 = {
       {"libsvtav1", AV_HWDEVICE_TYPE_NONE, false, "preset=13:svtav1-params=pred-struct=0\\:scd=0", nullptr},

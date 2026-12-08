@@ -193,6 +193,12 @@ class StreamHub {
   ViewerState viewerState(const std::shared_ptr<Subscriber>& sub) const;
   size_t subscriberCount() const;
   CaptureStats stats() const;
+  /** Per-lane codec and counters, in configured lane order. */
+  struct LaneStats {
+    VideoCodec codec = VideoCodec::h264;
+    CaptureStats stats;
+  };
+  std::vector<LaneStats> laneStats() const;
   std::pair<int, int> dimensions() const;
   std::string error() const;
   std::string profileLevelId() const;

@@ -363,7 +363,9 @@ export function videoCodecString(bytes: Uint8Array): string {
   throw new RelayError('protocol_error', 'Keyframe is missing parameter sets');
 }
 
-export interface SocketTarget { socket: 'watch' | 'stream' | 'take' | 'control'; clipboard: boolean; audio: 'opus' | 'pcm' | null; video: boolean }
+export type VideoCodec = 'h264' | 'hevc' | 'av1';
+
+export interface SocketTarget { socket: 'watch' | 'stream' | 'take' | 'control'; clipboard: boolean; audio: 'opus' | 'pcm' | null; video: boolean; codec?: VideoCodec }
 
 /** Parses `/control` or `/stream` with canonical query flags, returning null for unknown, repeated, reordered, or conflicting flags. */
 export function parseSocketTarget(path: string): SocketTarget | null {
@@ -372,7 +374,10 @@ export function parseSocketTarget(path: string): SocketTarget | null {
   if (typeof path !== 'string' || !path.startsWith('/stream?')) return null;
   const flags = path.slice('/stream?'.length);
   if (!flags) return null;
-  const ranks: Record<string, number> = { 'view=1': 0, 'take=1': 1, 'clipboard=1': 2, 'audio=1': 3, 'audio=pcm': 3, 'video=0': 4 };
+  const ranks: Record<string, number> = {
+    'view=1': 0, 'take=1': 1, 'clipboard=1': 2, 'audio=1': 3, 'audio=pcm': 3, 'video=0': 4,
+    'codec=h264': 5, 'codec=hevc': 5, 'codec=av1': 5,
+  };
   const seen = new Set<string>();
   let last = -1;
   for (const flag of flags.split('&')) {
@@ -382,18 +387,20 @@ export function parseSocketTarget(path: string): SocketTarget | null {
   }
   const view = seen.has('view=1'), take = seen.has('take=1'), clipboard = seen.has('clipboard=1'), video = !seen.has('video=0');
   const audio: 'opus' | 'pcm' | null = seen.has('audio=pcm') ? 'pcm' : seen.has('audio=1') ? 'opus' : null;
+  const codec: VideoCodec | undefined = seen.has('codec=hevc') ? 'hevc' : seen.has('codec=av1') ? 'av1' : seen.has('codec=h264') ? 'h264' : undefined;
   if ((view && take) || (view && clipboard) || (!video && !audio)) return null;
-  return { socket: view ? 'watch' : take ? 'take' : 'stream', clipboard, audio, video };
+  return { socket: view ? 'watch' : take ? 'take' : 'stream', clipboard, audio, video, ...(codec === undefined ? {} : { codec }) };
 }
 
 /** Builds a canonical `/stream` request target, rejecting options the engine cannot accept. */
-export function streamPath(options: { view?: boolean; take?: boolean; clipboard?: boolean; audio?: 'opus' | 'pcm'; video?: boolean } = {}): string {
+export function streamPath(options: { view?: boolean; take?: boolean; clipboard?: boolean; audio?: 'opus' | 'pcm'; video?: boolean; codec?: VideoCodec } = {}): string {
   if (typeof options !== 'object' || options === null) throw new RelayError('invalid_input', 'Invalid stream options');
-  const { view, take, clipboard, audio, video } = options;
+  const { view, take, clipboard, audio, video, codec } = options;
   for (const [name, value] of [['view', view], ['take', take], ['clipboard', clipboard], ['video', video]] as const) {
     if (value !== undefined && typeof value !== 'boolean') throw new RelayError('invalid_input', `Invalid stream option ${name}`);
   }
   if (audio !== undefined && audio !== 'opus' && audio !== 'pcm') throw new RelayError('invalid_input', 'Invalid stream audio');
+  if (codec !== undefined && codec !== 'h264' && codec !== 'hevc' && codec !== 'av1') throw new RelayError('invalid_input', 'Invalid stream codec');
   if (view && take) throw new RelayError('invalid_input', 'View and take cannot be combined');
   if (view && clipboard) throw new RelayError('invalid_input', 'View and clipboard cannot be combined');
   if (video === false && audio === undefined) throw new RelayError('invalid_input', 'Audio is required when video is disabled');
@@ -403,7 +410,20 @@ export function streamPath(options: { view?: boolean; take?: boolean; clipboard?
   if (clipboard) flags.push('clipboard=1');
   if (audio !== undefined) flags.push(audio === 'opus' ? 'audio=1' : 'audio=pcm');
   if (video === false) flags.push('video=0');
+  if (codec !== undefined) flags.push(`codec=${codec}`);
   return flags.length ? `/stream?${flags.join('&')}` : '/stream';
+}
+
+/**
+ * Returns a canonical `/stream` target with the H.264 lane selected when the path requested HEVC or AV1.
+ * Returns null for an invalid path, a path without a codec, or one that already asks for H.264.
+ */
+export function fallbackStreamPath(path: string): string | null {
+  if (typeof path !== 'string') return null;
+  const target = parseSocketTarget(path);
+  if (!target?.codec || target.codec === 'h264') return null;
+  const flags = path.slice('/stream?'.length).split('&').map((flag) => flag.startsWith('codec=') ? 'codec=h264' : flag);
+  return `/stream?${flags.join('&')}`;
 }
 
 /** Returns the WebSocket URL and subprotocols for a valid `/stream` or `/control` request target on an engine origin. */

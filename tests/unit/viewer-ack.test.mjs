@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
-function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', rtc, audio } = {}) {
+function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = false, fetch = async () => ({ ok: false, status: 401 }), navigator, hash = '', search = '', configSupport, configureThrows = false, decoderError = false, rtc, audio } = {}) {
   const listeners = {}, windowListeners = {}, elements = {}, sockets = [], trace = [], animationFrames = new Map(), timers = [], intervals = new Map();
   const decodeQueue = [];
   let now = 0, nextAnimationFrame = 1, nextInterval = 1;
@@ -54,8 +54,9 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   }
   class Decoder {
     constructor(callbacks) { this.callbacks = callbacks; this.state = 'configured'; }
-    configure() {}
+    configure() { if (configureThrows) throw new Error('configure exploded'); }
     decode(chunk) {
+      if (decoderError) { this.callbacks.error(new Error('decode exploded')); return; }
       if (!decode) return;
       const output = () => this.callbacks.output({ timestamp: chunk.timestamp, close() { trace.push(['close', chunk.timestamp]); } });
       if (deferDecode) decodeQueue.push(output);
@@ -63,6 +64,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     }
     close() { this.state = 'closed'; }
   }
+  if (configSupport) Decoder.isConfigSupported = async (config) => ({ supported: configSupport(config) });
   const document = {
     hidden: false, body: element(), documentElement: element(), focused: true,
     hasFocus() { return this.focused; },
@@ -72,7 +74,7 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
   document.activeElement = document.body;
   const context = createContext({
     document, window: { devicePixelRatio, VideoDecoder: Decoder, EncodedVideoChunk: true, addEventListener: (name, callback) => { windowListeners[name] = callback; } },
-    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: 'http://localhost/', hash, pathname: '/', search: '' },
+    location: { protocol: 'http:', hostname: 'localhost', host: 'localhost', href: `http://localhost/${search}`, hash, pathname: '/', search },
     history: { replaceState() {} },
     URL, URLSearchParams, AbortSignal, AbortController, WebSocket: Socket, VideoDecoder: Decoder,
     EncodedVideoChunk: class { constructor(options) { Object.assign(this, options); } },
@@ -88,14 +90,18 @@ function viewer({ devicePixelRatio = 1, storage, decode = true, deferDecode = fa
     fetch, localStorage: storage, ...rtc?.globals, ...audio?.globals,
   });
   runInContext(readFileSync('dist/viewer/viewer.js', 'utf8'), context);
-  const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1) => runInContext(`(() => {
-    const data = new ArrayBuffer(${32 + payloadLength}), view = new DataView(data);
-    view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 1);
-    view.setUint16(6, ${seq === 1 ? 1 : 0}); view.setUint32(8, ${generation}); view.setUint32(12, ${seq});
-    view.setUint32(16, ${12 + payloadLength}); view.setUint16(20, ${width}); view.setUint16(22, ${height});
-    view.setBigUint64(24, ${stamp}n); new Uint8Array(data, 32).set([0, 0, 1, 103, 66, 0, 30, 0]);
-    relayViewer.socket.onmessage({ data });
-  })()`, context);
+  const frame = (seq, width = 1280, height = 720, payloadLength = 8, stamp = seq, generation = 1,
+    keyframeBytes = [0, 0, 1, 103, 66, 0, 30, 0]) => {
+    const length = Math.max(32 + payloadLength, 32 + keyframeBytes.length);
+    return runInContext(`(() => {
+      const data = new ArrayBuffer(${length}), view = new DataView(data);
+      view.setUint32(0, 0x4e534c31); view.setUint8(4, 1); view.setUint8(5, 1);
+      view.setUint16(6, ${seq === 1 ? 1 : 0}); view.setUint32(8, ${generation}); view.setUint32(12, ${seq});
+      view.setUint32(16, ${length - 20}); view.setUint16(20, ${width}); view.setUint16(22, ${height});
+      view.setBigUint64(24, ${stamp}n); new Uint8Array(data, 32).set(${JSON.stringify(keyframeBytes)});
+      relayViewer.socket.onmessage({ data });
+    })()`, context);
+  };
   const tick = (time) => {
     now = time;
     assert.equal(animationFrames.size, 1);
@@ -159,6 +165,73 @@ test('the sequence guard still rejects a gap', () => {
   app.frame(1);
   app.frame(3);
   assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+});
+
+const HEVC_KEYFRAME = [0, 0, 1, 64, 1, 1, 3, 0, 0, 1, 66, 1, 1];
+const statusText = (app) => app.document.querySelector('#status').textContent;
+
+test('an unsupported HEVC lane reconnects once with codec=h264', async () => {
+  const token = 'a'.repeat(64);
+  const app = viewer({ search: '?codec=hevc', hash: `#token=${token}`, configSupport: (config) => !config.codec.startsWith('hvc1') });
+  assert.equal(app.sockets.length, 1);
+  assert.match(app.sockets[0].url, /clipboard=1/);
+  assert.match(app.sockets[0].url, /codec=hevc/);
+  assert.deepEqual(app.sockets[0].protocols, ['nsl1', `bearer.${token}`]);
+  app.frame(1, 1280, 720, 13, 1, 1, HEVC_KEYFRAME);
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.match(app.sockets[1].url, /clipboard=1/);
+  assert.match(app.sockets[1].url, /codec=h264/);
+  assert.deepEqual(app.sockets[1].protocols, ['nsl1', `bearer.${token}`]);
+  assert.equal(statusText(app), 'HEVC not supported by this browser, switching to H.264');
+  assert.equal(app.context.window.nativeStats.decodeerrors, 0);
+});
+
+test('a failing H.264 fallback fails instead of reconnecting again', async () => {
+  const app = viewer({ search: '?codec=hevc', configSupport: () => false });
+  app.frame(1, 1280, 720, 13, 1, 1, HEVC_KEYFRAME);
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  app.frame(1);
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+  assert.match(statusText(app), /^H\.264 fallback failed: /);
+});
+
+test('a decoder failure with no codec request does not fall back', async () => {
+  const app = viewer({ configSupport: () => false });
+  app.frame(1);
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+  assert.doesNotMatch(statusText(app), /switching to H\.264/);
+});
+
+test('an already H.264 lane does not fall back', async () => {
+  const app = viewer({ search: '?codec=h264', configSupport: () => false });
+  app.frame(1);
+  await settle();
+  assert.equal(app.sockets.length, 1);
+  assert.equal(app.context.window.nativeStats.decodeerrors, 1);
+});
+
+test('a configure error after a supported probe falls back to H.264', async () => {
+  const app = viewer({ search: '?codec=hevc', configSupport: () => true, configureThrows: true });
+  app.frame(1, 1280, 720, 13, 1, 1, HEVC_KEYFRAME);
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.match(app.sockets[1].url, /codec=h264/);
+  assert.equal(statusText(app), 'HEVC not supported by this browser, switching to H.264');
+});
+
+test('a decoder error after configure falls back to H.264', async () => {
+  const app = viewer({ search: '?codec=hevc', configSupport: () => true, decoderError: true });
+  app.frame(1, 1280, 720, 13, 1, 1, HEVC_KEYFRAME);
+  await settle();
+  assert.equal(app.sockets.length, 2);
+  assert.match(app.sockets[1].url, /codec=h264/);
+  assert.equal(statusText(app), 'HEVC not supported by this browser, switching to H.264');
 });
 
 test('a burst of six frames draws in order across six animation frames', () => {

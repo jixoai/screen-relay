@@ -294,12 +294,15 @@ struct CaptureEncoder::Impl {
       const PixelFormat format = source->pixelFormat();
       require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
       SurfacePlan plan;
-      source = fitCaptureSourceToBudget(std::move(source), settings.fps, &plan);
+      // Concurrent lanes compete for the same encoder hardware, so each lane is budgeted as if it encoded
+      // the combined frame rate and the surface is scaled down when that budget cannot be met.
+      const unsigned budget_fps = settings.fps * std::max(1u, settings.concurrent_lanes);
+      source = fitCaptureSourceToBudget(std::move(source), budget_fps, &plan, settings.concurrent_lanes);
       if (plan.scaled()) {
         std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
                      plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
                      surfaceFitStateName(plan.state), unsigned(plan.h264_level_idc / 10),
-                     unsigned(plan.h264_level_idc % 10), settings.fps);
+                     unsigned(plan.h264_level_idc % 10), budget_fps);
       }
       const auto dimensions = source->dimensions();
       const int width = dimensions.first, height = dimensions.second;

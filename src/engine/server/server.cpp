@@ -68,7 +68,7 @@ std::vector<CaptureSettings> laneSettings(const Config& config) {
   std::vector<CaptureSettings> lanes;
   for (const auto& codec : config.codecs) {
     lanes.push_back(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max,
-                                    config.encoder, codec});
+                                    config.encoder, codec, unsigned(config.codecs.size())});
   }
   if (lanes.empty()) lanes.push_back(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start,
                                                     config.bitrate_max, config.encoder, "h264"});
@@ -957,6 +957,29 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
 #else
             false;
 #endif
+        std::string lanes_json = ",\"lanes\":[";
+        {
+          const auto lanes = s->hub.laneStats();
+          for (size_t index = 0; index < lanes.size(); ++index) {
+            const auto& lane = lanes[index];
+            const auto& lane_stats = lane.stats;
+            const auto per = [](uint64_t total, uint64_t frames) {
+              return frames ? std::to_string(double(total) / double(frames) / 1e6) : std::string("0");
+            };
+            if (index) lanes_json += ",";
+            lanes_json += "{\"codec\":" + jsonString(videoCodecName(lane.codec)) +
+                          ",\"encoder\":" + jsonString(lane_stats.encoder) +
+                          ",\"hardware\":" + (lane_stats.hardware_encoder ? "true" : "false") +
+                          ",\"state\":" + jsonString(lane_stats.encoder_state) +
+                          ",\"captures\":" + std::to_string(lane_stats.captures) +
+                          ",\"encoded\":" + std::to_string(lane_stats.encoded) +
+                          ",\"dropped\":" + std::to_string(lane_stats.dropped_frames) +
+                          ",\"capture_ms\":" + per(lane_stats.capture_ns, lane_stats.captures) +
+                          ",\"convert_ms\":" + per(lane_stats.convert_ns, lane_stats.captures) +
+                          ",\"encode_ms\":" + per(lane_stats.encode_ns, lane_stats.encoded) + "}";
+          }
+          lanes_json += "]";
+        }
         const std::string json = "{\"version\":1,\"backend\":\"" + backend +
             "\",\"width\":" + std::to_string(s->width) + ",\"height\":" + std::to_string(s->height) +
             ",\"fps\":" + std::to_string(s->config.fps) +
@@ -971,6 +994,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
             ",\"rtc\":" + (rtc_enabled ? "true" : "false") +
             ",\"ice_servers\":" + std::to_string(s->config.ice_servers.size()) +
             ",\"input_endpoint\":\"/input\",\"max_input_batch\":" + std::to_string(max_input_batch) +
+            lanes_json +
             ",\"audio\":" + (audio.output ? "true" : "false") +
             ",\"audio_info\":{\"output\":" + (audio.output ? "true" : "false") +
             ",\"microphone\":" + (audio.microphone ? "true" : "false") +

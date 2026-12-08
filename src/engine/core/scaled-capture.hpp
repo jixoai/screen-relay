@@ -165,12 +165,20 @@ class ScaledCaptureSource final : public CaptureSource {
   std::optional<std::vector<DamageRect>> report_;
 };
 
-/** Wraps source with ScaledCaptureSource only when its dimensions exceed the H.264 Level 5.2 budget for fps. */
+/**
+ * Wraps source with ScaledCaptureSource only when its dimensions exceed the H.264 Level 5.2 budget for fps.
+ * Concurrent lanes share one encoder complex, so lane_count divides the macroblock budget between them.
+ */
 inline std::unique_ptr<CaptureSource> fitCaptureSourceToBudget(std::unique_ptr<CaptureSource> source,
-                                                               unsigned fps, SurfacePlan* out_plan = nullptr) {
+                                                               unsigned fps, SurfacePlan* out_plan = nullptr,
+                                                               unsigned lane_count = 1) {
   if (!source) throw std::runtime_error("capture source unavailable");
   const auto dims = source->dimensions();
-  const SurfaceBudget budget = SurfaceBudget::forFps(fps);
+  SurfaceBudget budget = SurfaceBudget::forFps(fps);
+  if (lane_count > 1) {
+    budget.max_macroblocks = SurfaceBudget::level52_max_macroblocks / lane_count;
+    budget.max_macroblocks_per_sec = SurfaceBudget::level52_max_macroblocks_per_sec / lane_count;
+  }
   const SurfacePlan plan = planSurface(dims.first, dims.second, budget, SurfaceScaleMode::exact);
   if (out_plan) *out_plan = plan;
   if (!plan.ok()) {

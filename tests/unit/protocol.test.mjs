@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { encodeInputRecord, encodeAck, encodeInput, encodeInputBatch, comboEvents, textEvents, batches, baseUrl, parseHeader, parseMessage, header, RelayError,
-  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, h264Codec, videoCodecString, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
+  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, fallbackStreamPath, h264Codec, videoCodecString, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const fromHex = text => new Uint8Array(text.match(/../g).map(byte => parseInt(byte, 16)));
 
@@ -207,13 +207,29 @@ test('stream paths are canonical and round-trip through the parser', () => {
   assert.equal(streamPath({ take: true, clipboard: true, audio: 'opus' }), '/stream?take=1&clipboard=1&audio=1');
   assert.equal(streamPath({ audio: 'pcm', video: false }), '/stream?audio=pcm&video=0');
   assert.equal(streamPath({ clipboard: true }), '/stream?clipboard=1');
+  assert.equal(streamPath({ view: true, codec: 'hevc' }), '/stream?view=1&codec=hevc');
+  assert.equal(streamPath({ audio: 'pcm', video: false, codec: 'av1' }), '/stream?audio=pcm&video=0&codec=av1');
+  assert.equal(streamPath({ codec: 'h264' }), '/stream?codec=h264');
   for (const options of [undefined, {}, { view: true, audio: 'opus' }, { clipboard: true },
-    { video: false, audio: 'opus' }, { audio: 'pcm', video: false }, { take: true, audio: 'opus', video: false }]) {
+    { video: false, audio: 'opus' }, { audio: 'pcm', video: false }, { take: true, audio: 'opus', video: false },
+    { view: true, codec: 'hevc' }, { codec: 'av1' }]) {
     assert.notEqual(parseSocketTarget(streamPath(options)), null);
   }
   for (const options of [null, 'stream', { view: true, take: true }, { view: true, clipboard: true }, { video: false },
-    { audio: 'x' }, { view: '1' }, { take: 1 }, { clipboard: 'yes' }, { video: 'no' }]) {
+    { audio: 'x' }, { view: '1' }, { take: 1 }, { clipboard: 'yes' }, { video: 'no' }, { codec: 'vp9' }]) {
     assert.throws(() => streamPath(options), { reason: 'invalid_input' });
+  }
+});
+
+test('fallback stream paths select the H.264 lane only when requested', () => {
+  assert.equal(fallbackStreamPath('/stream?view=1&codec=hevc'), '/stream?view=1&codec=h264');
+  assert.equal(fallbackStreamPath('/stream?view=1&codec=av1'), '/stream?view=1&codec=h264');
+  assert.equal(fallbackStreamPath('/stream?take=1&clipboard=1&audio=1&codec=hevc'), '/stream?take=1&clipboard=1&audio=1&codec=h264');
+  assert.equal(fallbackStreamPath('/stream?audio=pcm&video=0&codec=av1'), '/stream?audio=pcm&video=0&codec=h264');
+  assert.equal(fallbackStreamPath('/stream?codec=hevc'), '/stream?codec=h264');
+  for (const path of ['/stream?view=1', '/stream', '/control', '/stream?view=1&codec=h264',
+    '/stream?codec=vp9', '/stream?codec=hevc&view=1', '/stream?view=1&codec=hevc&codec=av1', undefined, null]) {
+    assert.equal(fallbackStreamPath(path), null);
   }
 });
 

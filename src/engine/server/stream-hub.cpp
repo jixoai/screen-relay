@@ -762,6 +762,12 @@ CaptureStats StreamHub::stats() const {
   return lanes_.empty() ? CaptureStats{} : lanes_.front()->capture->stats();
 }
 
+std::vector<StreamHub::LaneStats> StreamHub::laneStats() const {
+  std::vector<LaneStats> out;
+  for (const auto& lane : lanes_) out.push_back(LaneStats{lane->codec, lane->capture->stats()});
+  return out;
+}
+
 std::pair<int, int> StreamHub::dimensions() const {
   return lanes_.empty() ? std::pair<int, int>{0, 0} : lanes_.front()->capture->dimensions();
 }

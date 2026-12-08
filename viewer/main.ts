@@ -1,6 +1,7 @@
 import {
   CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
-  encodeTrackMask, isLoopback, parseMessage, socketTarget, streamPath, validToken, videoCodecString, type InputEvent, type Message,
+  encodeTrackMask, fallbackStreamPath, isLoopback, parseMessage, socketTarget, streamPath, validToken, videoCodecString,
+  type InputEvent, type Message, type VideoCodec,
 } from '../src/protocol/index.js';
 import {
   audible, audioView, effectiveSettings, initialAudio, micOpen, micSending, reduceAudio,
@@ -34,6 +35,13 @@ function parseTransport(value: string | null): TransportMode {
 }
 const transportParam = new URLSearchParams(location.hash.slice(1)).get('transport');
 const transportMode: TransportMode = parseTransport(transportParam);
+/** Reads the codec lane the viewer URL asked for; missing or unknown values use the engine default (H.264). */
+function parseVideoCodec(value: string | null): VideoCodec | undefined {
+  return value === 'h264' || value === 'hevc' || value === 'av1' ? value : undefined;
+}
+let streamCodec = parseVideoCodec(new URLSearchParams(location.search).get('codec'));
+/** Set once a non-H.264 lane falls back to H.264, so a failing H.264 lane cannot reconnect forever. */
+let codecFallbackUsed = false;
 /** True when the link is allowed WebRTC and a WebSocket fallback behind it. */
 const rtcFallback = transportMode === 'rtc';
 let transport: TransportState = { state: 'ws-connecting' };
@@ -1654,7 +1662,7 @@ function connect() {
   }
   connectWs();
 }
-function connectWs() {
+function connectWs(path?: string) {
   endRtc();
   video.hidden = true;
   canvas.hidden = false;
@@ -1674,19 +1682,33 @@ function connectWs() {
   dispatchAudio({ type: 'link', link: 'closed' });
   transport = fellBackToWs ? { state: 'rtc-fallback-ws', reason: fellBackToReason } : { state: 'ws-connecting' };
   setStatus('Connecting…');
-  connectWhenAudioReady(current, () => openWs(current));
+  connectWhenAudioReady(current, () => openWs(current, path));
 }
-function openWs(current: number) {
+function openWs(current: number, requestedPath?: string) {
   const withVideo = audio.video.state === 'active' || !streamAudio();
   if (withVideo && (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window))) {
     setStatus('WebCodecs unavailable in this browser');
     return;
   }
   const sync = access === 'owner';
-  const path = streamPath({
+  const path = requestedPath ?? streamPath({
     view: viewOnly, take: !viewOnly && takeRequested, clipboard: !viewOnly && sync, audio: streamAudio(), video: withVideo ? undefined : false,
+    codec: streamCodec,
   });
   takeRequested = false;
+  const codecLabel = streamCodec === 'hevc' ? 'HEVC' : streamCodec === 'av1' ? 'AV1' : 'This codec';
+  const codecFailure = (message: string) => {
+    if (current !== epoch) return;
+    const next = codecFallbackUsed ? null : fallbackStreamPath(path);
+    if (next) {
+      codecFallbackUsed = true;
+      streamCodec = 'h264';
+      connectWs(next);
+      setStatus(`${codecLabel} not supported by this browser, switching to H.264`);
+      return;
+    }
+    fail(codecFallbackUsed ? `H.264 fallback failed: ${message}` : message);
+  };
   const target = socketTarget(new URL(`${location.protocol}//${location.host}`), path, accessToken);
   socket = new WebSocket(target.url, target.protocols);
   transportBroken = false;
@@ -1773,29 +1795,45 @@ function openWs(current: number) {
             }
           },
           error(error: Error) {
-            if (current === epoch && decoder === instance) fail(`Decode failed: ${error.message}`);
+            if (current === epoch && decoder === instance) codecFailure(`Decode failed: ${error.message}`);
           },
         } as any);
         decoder = instance;
         if (typeof VideoDecoder.isConfigSupported !== 'function') {
           // Older WebCodecs builds have no static probe; the decoder's error callback reports unsupported codecs instead.
-          instance.configure(config);
+          try {
+            instance.configure(config);
+          } catch (error: any) {
+            codecFailure(`Codec ${config.codec} is not supported by this browser: ${error.message}`);
+          }
         } else {
           // Probe before configure; later frames await the same check, so decoding keeps message order.
           decoderReady = VideoDecoder.isConfigSupported(config).then((support) => {
-            if (!support.supported) throw new Error(`Codec ${config.codec} is not supported by this browser`);
-            if (decoder === instance) instance.configure(config);
+            if (decoder !== instance) return;
+            if (!support.supported) {
+              codecFailure(`Codec ${config.codec} is not supported by this browser`);
+              return;
+            }
+            try {
+              instance.configure(config);
+            } catch (error: any) {
+              codecFailure(`Codec ${config.codec} is not supported by this browser: ${error.message}`);
+            }
           }).catch((error: any) => {
-            if (decoder === instance) fail(error.message);
+            if (decoder === instance) codecFailure(error.message);
           });
         }
       }
       const ready = decoderReady;
       if (ready) await ready;
       if (current !== epoch || !decoder) return;
-      decoder.decode(
-        new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp, data }),
-      );
+      try {
+        decoder.decode(
+          new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp, data }),
+        );
+      } catch (error: any) {
+        if (current === epoch) codecFailure(`Decode failed: ${error.message}`);
+      }
     } catch (error: any) {
       if (current === epoch) fail(error.message);
     }
