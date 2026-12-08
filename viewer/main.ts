@@ -156,7 +156,28 @@ function releaseLatched() {
   for (const code of latched.keys()) releaseKey(code);
   clearLatched();
 }
-const authHeaders = () => accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+/**
+ * True when an upstream proxy authenticates the session and injects the engine token
+ * itself. The desk agent does exactly that, so the page must neither ask for the token
+ * nor keep a copy: one credential (the desk session) owns the whole connection.
+ */
+let proxied = false;
+const authHeaders = () => !proxied && accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+/**
+ * Retires the token fields once the engine has answered without one. Either an upstream
+ * proxy injects the device token (the desk agent) or the engine simply has none, and in
+ * both cases asking a person to paste a token is noise.
+ */
+function retireTokenUi(): void {
+  proxied = true;
+  accessToken = '';
+  const input = document.querySelector('#access-token') as HTMLInputElement | null;
+  if (!input) return;
+  input.value = '';
+  input.hidden = true;
+  const label = input.previousElementSibling as HTMLElement | null;
+  if (label && label.tagName === 'LABEL') label.hidden = true;
+}
 type ClipboardSync =
   | { state: 'idle' }
   | { state: 'awaiting-copy'; generation: number; result: Promise<boolean>; resolve: (changed: boolean) => void; timer: ReturnType<typeof setTimeout> }
@@ -660,6 +681,12 @@ let pc: RTCPeerConnection | undefined, channel: RTCDataChannel | undefined, even
 let rtcReceived: number | undefined, rtcDecoded: number | undefined, rtcSamplingPeer: RTCPeerConnection | undefined, videoFrameHandle = 0, rtcWidth = 0, rtcHeight = 0;
 /** What the engine reports about WebRTC: whether it is available, and the STUN and TURN servers it wants used. */
 type RtcConfig = { enabled: boolean; iceServers?: RTCIceServer[] };
+/** desk-rtc, the Go bridge the agent exposes at /__rtc. It stands in when the engine was built without WebRTC. */
+type RtcBridge = { base: string; codec: string };
+let rtcBridge: RtcBridge | null = null;
+let bridgeProbe: Promise<RtcConfig | null> | undefined;
+/** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
+let hostCodec = 'h264';
 /** How long the background WebRTC upgrade may take before the viewer keeps the WebSocket stream, in ms. */
 const RTC_PROBE_TIMEOUT_MS = 8000;
 /** How often a frame is acknowledged on an events channel that cannot wait for a presented video frame, in ms. */
@@ -701,7 +728,38 @@ async function rtcConfig(): Promise<RtcConfig | null> {
   const response = await fetch('/rtc/config', {
     cache: 'no-store', redirect: 'error', headers: authHeaders(), signal: AbortSignal.timeout(5000),
   });
-  return response.ok ? await response.json() : null;
+  if (response.ok) {
+    const config = (await response.json()) as RtcConfig;
+    if (config?.enabled) return config;
+  }
+  return bridgeConfig();
+}
+/**
+ * Probes the desk bridge once. The engine build used by the desk service has no WebRTC
+ * compiled in, so the agent's bridge is the only peer connection that can be offered.
+ */
+function bridgeConfig(): Promise<RtcConfig | null> {
+  if (!bridgeProbe) {
+    bridgeProbe = (async () => {
+      try {
+        const health = await fetch('/__rtc/healthz', {
+          cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(2000),
+        });
+        if (health.ok) rtcBridge = { base: '/__rtc', codec: hostCodec === 'hevc' ? 'hevc' : 'h264' };
+      } catch { /* no bridge: keep the WebSocket stream */ }
+      if (!rtcBridge) return null;
+      try {
+        const ice = await fetch(`${rtcBridge.base}/ice`, {
+          cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(3000),
+        });
+        const body = ice.ok ? await ice.json() : null;
+        return { enabled: true, iceServers: Array.isArray(body?.iceServers) ? body.iceServers : [] };
+      } catch {
+        return { enabled: true };
+      }
+    })();
+  }
+  return bridgeProbe;
 }
 /** Reads the 20-byte frame metadata the engine sends on the events channel, which carries no frame payload. */
 function parseFrameMark(data: ArrayBuffer): { generation: number; sequence: number } | null {
@@ -815,13 +873,15 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
       done();
     });
   });
-  const answer = await fetch(viewOnly ? '/rtc?view=1' : '/rtc', {
+  // The desk bridge answers /offer and packetizes the engine's lane codec; the engine answers /rtc.
+  const endpoint = rtcBridge ? `${rtcBridge.base}/offer?codec=${rtcBridge.codec}` : viewOnly ? '/rtc?view=1' : '/rtc';
+  const answer = await fetch(endpoint, {
     method: 'POST', cache: 'no-store', redirect: 'error', body: peer.localDescription!.sdp,
     headers: { 'content-type': 'application/sdp', ...authHeaders() }, signal: AbortSignal.timeout(10000),
   });
   if (!answer.ok) throw new Error((await answer.json().catch(() => null))?.error ?? `HTTP ${answer.status}`);
   const locationHeader = answer.headers.get('location');
-  const session = locationHeader ? new URL(locationHeader, location.href).href : '/rtc/session';
+  const session = locationHeader ? new URL(locationHeader, location.href).href : rtcBridge ? `${rtcBridge.base}/session` : '/rtc/session';
   try {
     await peer.setRemoteDescription({ type: 'answer', sdp: await answer.text() });
   } catch (error) {
@@ -2038,18 +2098,32 @@ function hudText(fps: number, mbps: number, metrics: string) {
 function loadCapabilities() {
   if (access !== 'owner') return;
   const sentAt = performance.now();
+  const sentToken = !!accessToken;
   fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
-    .then((response) => (response.ok ? response.json() : null))
+    .then((response) => {
+      if (response.ok && !sentToken && !proxied && access === 'owner') retireTokenUi();
+      return response.ok ? response.json() : null;
+    })
     .then((data) => {
       const receivedAt = performance.now();
       if (Number.isFinite(data?.clock_us)) clockOffset = clockSync(data.clock_us, sentAt, receivedAt);
       const lane = Array.isArray(data?.lanes) ? data.lanes[0] : null;
+      if (typeof lane?.codec === 'string') hostCodec = lane.codec;
       if (lane) hostPipeline = { captureMs: Number(lane.capture_ms) || 0, encodeMs: (Number(lane.convert_ms) || 0) + (Number(lane.encode_ms) || 0) };
       if (Number.isFinite(data?.fps) && data.fps > 0) configuredFps = data.fps;
       if (typeof data?.encoder === 'string') activeEncoder = data.encoder;
       if (typeof data?.transfer_tier === 'string' || typeof data?.transfer_tier === 'number') activeTransferTier = data.transfer_tier;
       clipboardAvailable = data?.clipboard === true;
       rtcOffered = data?.rtc === true;
+      // The engine may have been built without WebRTC while the desk bridge is right
+      // there, so an absent engine offer is not the end of the question.
+      if (!rtcOffered) {
+        void bridgeConfig().then((bridge) => {
+          if (!bridge?.enabled) return;
+          rtcOffered = true;
+          maybeProbeRtc();
+        }).catch(() => {});
+      }
       applyTarget(targetOSFromBackend(data?.backend));
       applyControl();
       maybeProbeRtc();
@@ -2131,12 +2205,13 @@ function checkAccess(current: number) {
   if (access !== 'owner') return;
   fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
     .then((response) => {
-      if (response.status !== 401 || current !== epoch) return;
+      if (response.status !== 401 || current !== epoch || proxied) return;
       clearTimeout(retryTimer);
       setStatus(accessToken ? 'Access token rejected' : 'Access token required');
       setExpanded(true);
       showPanel('connection', true);
-      (document.querySelector('#access-token') as HTMLInputElement).focus();
+      const tokenInput = document.querySelector('#access-token') as HTMLInputElement | null;
+      if (tokenInput && !tokenInput.hidden) tokenInput.focus();
     })
     .catch(() => {});
 }
@@ -2422,6 +2497,14 @@ for (const name of ['pointerdown', 'keydown']) {
 }
 (globalThis as any).navigator?.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
 watchMicPermission();
+// ?debug=1 exposes transport internals so an end-to-end test can assert on the link
+// state instead of scraping the HUD text.
+if (new URLSearchParams(location.search).get('debug') === '1') {
+  (globalThis as any).__relayDebug = () => ({
+    transport, probeNote, rtcOffered, proxied, bridge: rtcBridge,
+    audioVideo: audio.video.state, access,
+  });
+}
 if (!document.hidden) startHud();
 applyScale();
 applyMeta();

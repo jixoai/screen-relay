@@ -1449,7 +1449,9 @@ test('the default transport opens the WebSocket at once and stays live when the 
   assert.equal(stats.transportState, 'ws-live');
   assert.equal(stats.transport.rtcProbe, 'idle');
   assert.equal(stats.probe, null);
-  assert.deepEqual(requests, ['/capabilities']);
+  // With no WebRTC in the engine the viewer still asks the desk bridge once; a 404 here
+  // means "no bridge" and the WebSocket stream simply stays live.
+  assert.deepEqual(requests, ['/capabilities', '/__rtc/healthz']);
   assert.equal(app.context.window.nativeStats.decodeerrors, 0);
   assert.equal(app.document.querySelector('#status').textContent, 'Live · you have control');
   assert.equal(app.sockets[0].readyState, 1);

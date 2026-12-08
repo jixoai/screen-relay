@@ -1,0 +1,11 @@
+#!/bin/sh
+dir=.; backends=; target=
+while [ $# -gt 0 ]; do
+  case "$1" in -C) dir=$2; shift ;; BACKENDS=*) backends=${1#BACKENDS=} ;; -*) ;; *) target=$1 ;; esac
+  shift
+done
+[ "$target" = deps ] && exit 0
+[ -z "$FAKE_MAKE_FAIL" ] || { echo 'fake compiler error'; exit 2; }
+sleep "${FAKE_MAKE_SLEEP:-0}"
+printf '#!/bin/sh\necho "Compiled backends: %s"\n' "$(echo "$backends" | sed 's/ /, /g')" > "$dir/relay-engine"
+chmod +x "$dir/relay-engine"

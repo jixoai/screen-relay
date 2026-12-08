@@ -269,11 +269,11 @@ int main() {
     for (unsigned i = 0; i < on_budget_count; ++i) publish_on_hardware(on_budget);
     for (unsigned i = 1; i < misses_below_threshold; ++i) publish_on_hardware(slow);
     publish_on_hardware(slow);
+    // Slowness alone must never demote the lane: software is slower than the hardware it
+    // would replace, so the encoder keeps publishing even with a full window of misses.
     const auto decision = ctrl.evaluate(slow, false);
-    assert(decision.action == EncoderAction::publish && decision.switched_to_software);
-    assert(ctrl.state() == EncoderState::software_active && ctrl.name() == "x264");
-    assert(ctrl.fallbackCount() == 1 && hardwareEncoderCoolingDown("fake_hw"));
-    assert(std::strcmp(transferTierName(ctrl.transferTier()), "software") == 0);
+    assert(decision.action == EncoderAction::publish && !decision.switched_to_software);
+    assert(ctrl.state() == EncoderState::hardware_active && ctrl.fallbackCount() == 0);
   }
 
   {

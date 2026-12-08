@@ -206,6 +206,8 @@ class EncoderController {
   unsigned consecutive_sw_failures_ = 0;
   bool hw_recovered_once_ = false;
   unsigned healthy_hw_frames_ = 0;
+  /** Logs the sustained-budget warning once instead of on every frame. */
+  bool budget_warned_ = false;
   /** Encoder name that forced the software fallback, so recovery can retry exactly that one. */
   std::string failed_hw_name_;
   std::array<bool, budget_window_frames> budget_misses_{};

@@ -376,11 +376,15 @@ EncoderDecision EncoderController::publishHardwareFrame(uint64_t encode_ns) {
   budget_miss_total_ += missed;
   budget_index_ = (budget_index_ + 1) % budget_window_frames;
 
+  // A hardware encoder that is merely slow must not be swapped for a software one: the
+  // software path is several times slower at the same resolution, so the fallback would
+  // turn "40 fps at 4K" into "16 fps at 4K". Sustained overshoot is reported once and the
+  // pipeline's own backpressure drops what cannot be encoded in time.
   if (config_.preference == "auto" && budget_count_ >= budget_window_frames &&
-      budget_miss_total_ >= budget_miss_threshold) {
-    const auto reason = "encode time exceeded the frame budget on " + std::to_string(budget_miss_total_) +
-                        " of the last " + std::to_string(budget_window_frames) + " frames";
-    return fallBackFromHardware(reason, EncoderAction::publish);
+      budget_miss_total_ >= budget_miss_threshold && !budget_warned_) {
+    budget_warned_ = true;
+    std::fprintf(stderr, "capture: hardware encode exceeds the %.1f ms budget on %u of the last %u frames; keeping hardware\n",
+                 static_cast<double>(frame_budget_ns) / 1e6, budget_miss_total_, budget_window_frames);
   }
   return {EncoderAction::publish, false, {}};
 }
