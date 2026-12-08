@@ -448,6 +448,8 @@ export class Session {
     const engineCommand = [engine, '--bind', bind, '--port', String(this.args.port), '--fps', String(this.args.fps), '--bitrate-min', String(this.args.bitrateMin), '--bitrate-start', String(this.args.bitrateStart), '--bitrate-max', String(this.args.bitrateMax)];
     engineCommand.push('--backend', backend);
     if (this.args.encoder && this.args.encoder !== 'auto') engineCommand.push('--encoder', this.args.encoder);
+    const codecs = Array.isArray(this.args.codec) ? (this.args.codec as string[]) : [];
+    for (const codec of codecs) engineCommand.push('--codec', codec);
     const iceServersFile = this.args['ice-servers-file'] ?? join(this.dir, 'ice-servers');
     if (this.args['ice-server']?.length && !this.args['ice-servers-file']) writePrivateFile(iceServersFile, `${this.args['ice-server'].join('\n')}\n`);
     if (this.args['ice-server']?.length || this.args['ice-servers-file']) engineCommand.push('--ice-servers-file', iceServersFile);
