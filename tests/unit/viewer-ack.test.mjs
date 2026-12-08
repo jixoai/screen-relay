@@ -1603,9 +1603,12 @@ test('the HUD reports drawn FPS and stream Mbps over WebRTC', async () => {
   peer.statsSource = () => rtcReport(102_000_000, 120);
   app.setTime(1000);
   await app.hudTick();
-  assert.match(hud(), /Stream 1920x1080 @ 60 fps · h264 · tier 2 · WebRTC/);
-  assert.match(hud(), /Drawn FPS: 60\.0/);
-  assert.match(hud(), /Stream Mbps: 16\.00/);
+  assert.match(hud(), /Transport: WebRTC/);
+  assert.match(hud(), /Source: 1920×1080 @ 60 fps/);
+  assert.match(hud(), /Codec: H\.264/);
+  assert.match(hud(), /Transfer: 2/);
+  assert.match(hud(), /Drawn: 60\.0 fps/);
+  assert.match(hud(), /Bitrate: 16\.00 Mbps/);
   assert.equal(app.context.window.nativeStats.bytes, 2_000_000);
   assert.equal(app.context.window.nativeStats.drawn, 60);
 });
@@ -1626,7 +1629,7 @@ test('presented video frames drive the WebRTC FPS when requestVideoFrameCallback
   callbacks.shift()();
   await tick;
   assert.equal(app.context.window.nativeStats.drawn, 3);
-  assert.match(hud(), /Drawn FPS: 3\.0/);
+  assert.match(hud(), /Drawn: 3\.0 fps/);
 });
 
 test('WebRTC stats samples never overlap and a counter reset does not report a rate', async () => {
@@ -1651,7 +1654,7 @@ test('WebRTC stats samples never overlap and a counter reset does not report a r
   peer.statsSource = () => rtcReport(10, 61);
   app.setTime(3000);
   await app.hudTick();
-  assert.match(hud(), /Stream Mbps: 0\.00/);
+  assert.match(hud(), /Bitrate: 0\.00 Mbps/);
   assert.equal(app.context.window.nativeStats.bytes, 0);
 });
 
@@ -1697,9 +1700,9 @@ test('falling back from WebRTC waits for the session delete before opening the W
   app.frame(1, 1280, 720, 100_000);
   app.setTime(2000);
   await app.hudTick();
-  assert.match(app.document.querySelector('#hud').textContent, /· WS ·/);
-  assert.match(app.document.querySelector('#hud').textContent, /Drawn FPS: 1\.0/);
-  assert.match(app.document.querySelector('#hud').textContent, /Stream Mbps: 0\.80/);
+  assert.match(app.document.querySelector('#hud').textContent, /Transport: WS/);
+  assert.match(app.document.querySelector('#hud').textContent, /Drawn: 1\.0 fps/);
+  assert.match(app.document.querySelector('#hud').textContent, /Bitrate: 0\.80 Mbps/);
 });
 
 function fakeAudio({ opus = true, decodeThrows = false } = {}) {

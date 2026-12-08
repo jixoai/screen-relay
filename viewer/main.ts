@@ -12,6 +12,7 @@ import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
   type TargetOS,
 } from './platform.js';
+import { hudRows } from './hud.js';
 
 declare const __RELAY_AUDIO_WORKLET__: string;
 
@@ -687,6 +688,9 @@ let rtcBridge: RtcBridge | null = null;
 let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
+/** Diagnosis of the last failed WebRTC probe, so a timeout can name its own cause. */
+let lastProbe: Record<string, unknown> | null = null;
+let retryProbeTimer: ReturnType<typeof setTimeout> | undefined;
 /** How long the background WebRTC upgrade may take before the viewer keeps the WebSocket stream, in ms. */
 const RTC_PROBE_TIMEOUT_MS = 8000;
 /** How often a frame is acknowledged on an events channel that cannot wait for a presented video frame, in ms. */
@@ -823,14 +827,29 @@ function receiveEvents(events: RtcEvents, data: ArrayBuffer) {
  * viewer takes audio it also negotiates one Opus transceiver up front, `sendrecv` while controlling and `recvonly` when view
  * only, so the microphone later switches with `replaceTrack` and never renegotiates.
  */
+/**
+ * Ranks a receiver codec for the offer.
+ *
+ * The host encoder decides what the bridge can send, so that codec must be offered first:
+ * preferring H.264 against an HEVC lane negotiates a codec nobody transmits and the peer
+ * connects while decoding nothing.
+ */
+function rankCodec(codec: RTCRtpCodec, host: string): number {
+  const mime = codec.mimeType.toLowerCase();
+  const wanted = host === 'hevc' || host === 'h265' ? 'video/h265' : host === 'av1' ? 'video/av1' : 'video/h264';
+  if (mime === wanted) {
+    // Among H.264 profiles the baseline one is the safest default.
+    return /profile-level-id=42e01f/i.test(codec.sdpFmtpLine ?? '') || wanted !== 'video/h264' ? 0 : 1;
+  }
+  if (mime === 'video/h264' && /packetization-mode=1/.test(codec.sdpFmtpLine ?? '')) return 2;
+  return 3;
+}
 function createPeer(config: RtcConfig, live: boolean): { peer: RTCPeerConnection; input: RTCDataChannel; events: RtcEvents; audioTransceiver?: RTCRtpTransceiver } {
   const peer = new RTCPeerConnection({ iceServers: config.iceServers ?? [] });
   const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
   const codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs;
   if (codecs && transceiver.setCodecPreferences) {
-    const rank = (codec: RTCRtpCodec) => codec.mimeType.toLowerCase() !== 'video/h264' || !/packetization-mode=1/.test(codec.sdpFmtpLine ?? '') ? 2
-      : /profile-level-id=42e01f/i.test(codec.sdpFmtpLine ?? '') ? 0 : 1;
-    transceiver.setCodecPreferences([...codecs].sort((a, b) => rank(a) - rank(b)));
+    transceiver.setCodecPreferences([...codecs].sort((a, b) => rankCodec(a, hostCodec) - rankCodec(b, hostCodec)));
   }
   const receiver = transceiver.receiver as RTCRtpReceiver & { jitterBufferTarget?: number | null; playoutDelayHint?: number };
   if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
@@ -1069,8 +1088,11 @@ async function openRtc(current: number) {
   }
 }
 /** True when this page could still upgrade its live WebSocket stream to WebRTC. */
+/** Upgrades are retried a few times: a stream restart during signalling is transient. */
+const RTC_PROBE_ATTEMPTS = 4;
+let probeAttempts = 0;
 function canProbeRtc(): boolean {
-  return transportMode === 'auto' && !probeAttempted && !fellBackToWs;
+  return transportMode === 'auto' && !fellBackToWs && probeAttempts < RTC_PROBE_ATTEMPTS;
 }
 function maybeProbeRtc() {
   if (!canProbeRtc() || !rtcOffered || probe || audio.video.state !== 'active') return;
@@ -1084,6 +1106,16 @@ function abandonProbe(reason: string) {
   probe = undefined;
   attempt.done = true;
   probeNote = reason;
+  // Kept for diagnosis: "timed out" alone cannot say which half of the handshake stalled.
+  lastProbe = {
+    reason,
+    connected: attempt.connected,
+    presenting: attempt.presenting,
+    attached: attempt.attached,
+    session: !!attempt.session,
+    connectionState: attempt.pc?.connectionState ?? null,
+    iceState: attempt.pc?.iceConnectionState ?? null,
+  };
   clearTimeout(attempt.timer);
   if (attempt.pc) {
     attempt.pc.onconnectionstatechange = null;
@@ -1093,6 +1125,10 @@ function abandonProbe(reason: string) {
   if (attempt.attached && !pc) video.srcObject = null;
   if (attempt.pc) detachRtcAudio(attempt.pc);
   if (transport.state === 'ws-live') transport = { state: 'ws-live', rtcProbe: 'unavailable' };
+  if (probeAttempts < RTC_PROBE_ATTEMPTS) {
+    clearTimeout(retryProbeTimer);
+    retryProbeTimer = setTimeout(() => { if (!fellBackToWs) void probeRtcUpgrade(); }, 2500);
+  }
 }
 /** Takes the stream over to WebRTC once the probe is connected and its video is actually playing, leaving the canvas untouched until then. */
 function tryCutOver(attempt: RtcProbeSession) {
@@ -1114,6 +1150,13 @@ function tryCutOver(attempt: RtcProbeSession) {
   eventsChannel = events.channel;
   liveEvents = events;
   events.live = true;
+  // The WebSocket stream is closed above, so the bridge can take input without evicting
+  // anyone; until this call the bridge stays view-only to keep the probe non-disruptive.
+  if (rtcBridge && attempt.session) {
+    void fetch(`${rtcBridge.base}/sessions/${attempt.session.split('/').pop()}/claim`, {
+      method: 'POST', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
+  }
   rtcSession = attempt.session;
   rtcAudioTransceiver = attempt.audioTransceiver;
   generation = events.generation;
@@ -1140,6 +1183,7 @@ async function probeRtcUpgrade() {
   if (!canProbeRtc() || probe || !rtcOffered) return;
   if (transport.state !== 'ws-live' || transport.rtcProbe !== 'idle') return;
   probeAttempted = true;
+  probeAttempts++;
   transport = { state: 'ws-live', rtcProbe: 'probing' };
   const current = epoch;
   const attempt: RtcProbeSession = { timer: undefined, connected: false, presenting: false, attached: false, done: false };
@@ -2087,13 +2131,51 @@ let hudTimer: any, hudGeneration = 0, metricsRequest: AbortController | null, co
 function transportLabel(): string {
   return isRtcActive() ? 'WebRTC' : 'WS';
 }
-function hudText(fps: number, mbps: number, metrics: string) {
+/** Explains a WebSocket-only picture, so a degraded link is never silent. */
+function transportNote(): string {
+  if (isRtcActive()) return '';
+  if (!rtcOffered) return rtcBridge ? 'bridge found, stream still on WebSocket' : 'engine has no WebRTC; no desk bridge';
+  if (probeNote) return probeNote;
+  if (transport.rtcProbe === 'probing') return 'probing WebRTC…';
+  return '';
+}
+/** Paints the labelled statistics panel. */
+function renderHud(fps: number, mbps: number, metrics: string) {
   const live = isRtcActive();
   const width = live ? video.videoWidth || rtcWidth || canvas.width : canvas.width;
   const height = live ? video.videoHeight || rtcHeight || canvas.height : canvas.height;
-  const encoder = [activeEncoder, activeTransferTier === null ? '' : `tier ${activeTransferTier}`].filter(Boolean).join(' · ');
-  const stream = `Stream ${width}x${height}${configuredFps ? ` @ ${configuredFps} fps` : ''}${encoder ? ` · ${encoder}` : ''} · ${transportLabel()}`;
-  return `${stream} · Drawn FPS: ${fps.toFixed(1)} · Stream Mbps: ${mbps.toFixed(2)} · ${metrics}\n${formatLatency(latency.report())}`;
+  const rows = hudRows({
+    transport: transportLabel(),
+    transportNote: transportNote(),
+    codec: hostCodec,
+    encoder: activeEncoder ?? undefined,
+    transfer: activeTransferTier === null ? undefined : String(activeTransferTier),
+    width, height,
+    hostFps: configuredFps,
+    drawnFps: fps,
+    mbps,
+    latency: latency.report(),
+    metrics,
+  });
+  const hud = document.querySelector('#hud')!;
+  // Test harnesses stub a minimal document; the plain "label: value" form still carries
+  // the same facts, so the panel degrades instead of throwing there.
+  if (typeof document.createElement !== 'function' || !hud.replaceChildren) {
+    hud.textContent = rows.map((row) => `${row.label}: ${row.value}`).join('\n');
+    return;
+  }
+  hud.replaceChildren(...rows.map((row) => {
+    const line = document.createElement('div');
+    line.className = row.warn ? 'row warn' : 'row';
+    const key = document.createElement('span');
+    key.className = 'k';
+    key.textContent = row.label;
+    const value = document.createElement('span');
+    value.className = 'v';
+    value.textContent = row.value;
+    line.append(key, value);
+    return line;
+  }));
 }
 function loadCapabilities() {
   if (access !== 'owner') return;
@@ -2147,7 +2229,7 @@ function startHud() {
     const now = performance.now(), seconds = Math.max((now - previousTime) / 1000, 0.001);
     const fps = (stats.drawn - previousDrawn) / seconds;
     const mbps = (stats.bytes - previousBytes) * 8 / seconds / 1_000_000;
-    document.querySelector('#hud')!.textContent = hudText(fps, mbps, metrics);
+    renderHud(fps, mbps, metrics);
     previousTime = now;
     previousDrawn = stats.drawn;
     previousBytes = stats.bytes;
@@ -2189,7 +2271,7 @@ document.addEventListener('visibilitychange', () => {
     clearInterval(hudTimer);
     metricsRequest?.abort();
     metricsRequest = null;
-    document.querySelector('#hud')!.textContent = hudText(0, 0, METRICS_UNAVAILABLE);
+    renderHud(0, 0, METRICS_UNAVAILABLE);
     dispatchAudio({ type: 'hidden' });
     if (audio.video.state !== 'suspended') return;
     clearTimeout(deadline);
@@ -2502,9 +2584,10 @@ watchMicPermission();
 if (new URLSearchParams(location.search).get('debug') === '1') {
   (globalThis as any).__relayDebug = () => ({
     transport, probeNote, rtcOffered, proxied, bridge: rtcBridge,
-    audioVideo: audio.video.state, access,
+    audioVideo: audio.video.state, access, lastProbe,
   });
 }
+(globalThis as any).__relayDebugNote = () => lastProbe;
 if (!document.hidden) startHud();
 applyScale();
 applyMeta();
