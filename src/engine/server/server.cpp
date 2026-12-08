@@ -62,9 +62,23 @@ std::optional<FlowControl::TransportSample> streamTransportSample(lws* wsi, size
 }
 #endif
 }  // namespace
+namespace {
+/** One capture-and-encode lane per requested codec, so a viewer can pick the codec it decodes. */
+std::vector<CaptureSettings> laneSettings(const Config& config) {
+  std::vector<CaptureSettings> lanes;
+  for (const auto& codec : config.codecs) {
+    lanes.push_back(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max,
+                                    config.encoder, codec});
+  }
+  if (lanes.empty()) lanes.push_back(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start,
+                                                    config.bitrate_max, config.encoder, "h264"});
+  return lanes;
+}
+}  // namespace
+
 Server::Server(Config settings)
     : config(std::move(settings)),
-      hub(CaptureSettings{config.fps, config.bitrate_min, config.bitrate_start, config.bitrate_max, config.encoder},
+      hub(laneSettings(config),
           backendFor(config.backend).capture,
           [w = wake] { w->cancel(); }) {
   hub.setAudioPolicy(config.audio_policy);
@@ -226,7 +240,7 @@ int Server::startStream(lws* wsi, const Target& target, const ConnectionPlan& pl
     return -1;
   }
   const SubscriberRole role = target.socket == Socket::watch ? SubscriberRole::watch : SubscriberRole::controller;
-  auto sub = hub.attach(role, ++nextGeneration, target.clipboard, {}, StreamHub::Tracks{target.video, target.audio});
+  auto sub = hub.attach(role, ++nextGeneration, target.clipboard, {}, StreamHub::Tracks{target.video, target.audio}, target.codec);
   if (!sub) {
 #ifdef RELAY_RTC
     assignRtcInput();
@@ -1204,7 +1218,8 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
             };
             const SubscriberRole role = offer_can_input ? SubscriberRole::rtc : SubscriberRole::watch;
             auto sub = s->hub.attach(role, ++s->nextGeneration, offer_grant_id == 0, std::move(sinks),
-                                     StreamHub::Tracks{true, finished->audioNegotiated() ? AudioFormat::opus : AudioFormat::none});
+                                     StreamHub::Tracks{true, finished->audioNegotiated() ? AudioFormat::opus : AudioFormat::none},
+                                     VideoCodec::h264);  // built-in RTC negotiates H.264 only
             if (!sub) {
               if (offer_grant_id != 0) s->grants.release(offer_grant_id);
               finished->close();

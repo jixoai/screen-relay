@@ -216,30 +216,32 @@ std::vector<uint8_t> patchSpsZeroReorder(const uint8_t* raw, size_t len) {
   return patched;
 }
 
-bool appendParameterSets(CMFormatDescriptionRef format, std::vector<uint8_t>& out, int& nal_header_length) {
+bool appendParameterSets(CMFormatDescriptionRef format, std::vector<uint8_t>& out, int& nal_header_length, VideoCodec codec) {
+  const bool hevc = codec == VideoCodec::hevc;
   size_t count = 0;
-  if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, nullptr, nullptr, &count, &nal_header_length) != noErr) {
-    return false;
-  }
+  const OSStatus head =
+      hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, nullptr, nullptr, &count, &nal_header_length)
+           : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, nullptr, nullptr, &count, &nal_header_length);
+  if (head != noErr) return false;
   for (size_t i = 0; i < count; ++i) {
     const uint8_t* bytes = nullptr;
     size_t length = 0;
-    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &bytes, &length, nullptr, nullptr) != noErr ||
-        !bytes || !length) {
-      return false;
-    }
+    const OSStatus st =
+        hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &bytes, &length, nullptr, nullptr)
+             : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &bytes, &length, nullptr, nullptr);
+    if (st != noErr || !bytes || !length) return false;
     appendStartCode(out);
-    if ((bytes[0] & 31) == 7) {
+    if (!hevc && (bytes[0] & 31) == 7) {
       const auto patched = patchSpsZeroReorder(bytes, length);
       out.insert(out.end(), patched.begin(), patched.end());
     } else {
       out.insert(out.end(), bytes, bytes + length);
     }
   }
-  return count >= 2;
+  return count >= (hevc ? size_t(3) : size_t(2));
 }
 
-bool sampleToAnnexB(CMSampleBufferRef sample, bool& keyframe, std::vector<uint8_t>& out) {
+bool sampleToAnnexB(CMSampleBufferRef sample, bool& keyframe, std::vector<uint8_t>& out, VideoCodec codec) {
   out.clear();
   keyframe = false;
   CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
@@ -255,7 +257,9 @@ bool sampleToAnnexB(CMSampleBufferRef sample, bool& keyframe, std::vector<uint8_
   if (!format) return false;
   int nal_header_length = 4;
   if (keyframe) {
-    if (!appendParameterSets(format, out, nal_header_length)) return false;
+    if (!appendParameterSets(format, out, nal_header_length, codec)) return false;
+  } else if (codec == VideoCodec::hevc) {
+    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, nullptr, nullptr, nullptr, &nal_header_length);
   } else {
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, nullptr, nullptr, nullptr, &nal_header_length);
   }
@@ -310,6 +314,7 @@ class VideoToolboxEncoder final : public VideoEncoder {
 
   const std::string& name() const override { return name_; }
   bool hardware() const override { return true; }
+  VideoCodec codec() const override { return config_.codec; }
   TransferTier transferTier() const override { return TransferTier::zero_copy; }
   EncoderInput inputFormat() const override { return EncoderInput::native_handle; }
   unsigned maxInflight() const override { return vt_max_inflight; }
@@ -453,7 +458,7 @@ class VideoToolboxEncoder final : public VideoEncoder {
     } else if (!sample || (flags & kVTEncodeInfo_FrameDropped)) {
       res.status = EncodeStatus::dropped;
       res.error = "VideoToolbox dropped frame";
-    } else if (!sampleToAnnexB(sample, res.keyframe, res.annex_b)) {
+    } else if (!sampleToAnnexB(sample, res.keyframe, res.annex_b, config_.codec)) {
       res.status = EncodeStatus::failed;
       res.error = "converting VideoToolbox sample to Annex B failed";
     } else if (res.annex_b.size() > FlowControl::max_bytes) {
@@ -526,7 +531,9 @@ class VideoToolboxEncoder final : public VideoEncoder {
     CFRelease(io_props);
     CFRelease(cf_pix);
 
-    const OSStatus created = VTCompressionSessionCreate(nullptr, config_.width, config_.height, kCMVideoCodecType_H264,
+    const bool hevc = config_.codec == VideoCodec::hevc;
+    const OSStatus created = VTCompressionSessionCreate(nullptr, config_.width, config_.height,
+                                                        hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
                                                         enc_spec, src_attrs, nullptr, outputCallback, this, &session_);
     CFRelease(src_attrs);
     CFRelease(enc_spec);
@@ -539,7 +546,8 @@ class VideoToolboxEncoder final : public VideoEncoder {
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+                         hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
@@ -599,6 +607,11 @@ class VideoToolboxEncoder final : public VideoEncoder {
 }  // namespace
 
 std::unique_ptr<VideoEncoder> createVideoToolboxEncoder(const EncoderConfig& config, EncoderReadyCallback on_ready, std::string& error) {
+  // VideoToolbox exposes AV1 decode only, so an AV1 lane must use the libav backend until Apple ships an encoder.
+  if (config.codec == VideoCodec::av1) {
+    error = "VideoToolbox has no AV1 encoder on this macOS version";
+    return nullptr;
+  }
   auto enc = std::make_unique<VideoToolboxEncoder>(config, std::move(on_ready));
   if (!enc->init(error)) return nullptr;
   return enc;

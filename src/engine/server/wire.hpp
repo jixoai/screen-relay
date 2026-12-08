@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/encoder.hpp"
+
 #include "core/audio.hpp"
 #include "core/capture.hpp"
 #include "core/clipboard.hpp"
@@ -31,6 +33,8 @@ struct Target {
   bool clipboard = false;
   AudioFormat audio = AudioFormat::none;
   bool video = true;
+  /** Codec of the video lane this viewer decodes; h264 when the target does not ask. */
+  VideoCodec codec = VideoCodec::h264;
 };
 /**
  * Parses /control, or /stream with query flags in the order view=1, take=1, clipboard=1, audio=1|pcm, video=0, each at most once.

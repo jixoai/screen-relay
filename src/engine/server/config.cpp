@@ -433,7 +433,7 @@ bool parseConfig(int argc, char** argv, Config& config) {
     const std::string option = argv[i];
     if (option == "--help") {
       std::cout << "Usage: relay-engine [--bind ADDRESS] [--port PORT] [--viewer-dir DIR]\n"
-                   "  [--backend NAME] [--output NAME] [--encoder auto|x264|NAME] [--check]\n"
+                   "  [--backend NAME] [--output NAME] [--encoder auto|x264|NAME] [--codec h264|hevc|av1]... [--check]\n"
                    "  [--ice-server URL]... [--ice-servers-file FILE]\n"
                    "  [--audio-output auto|off] [--mic on-demand|off] [--audio-attached]\n"
                    "  [--audio-background continue|pause] [--echo-cancellation on|off]\n"
@@ -477,6 +477,12 @@ bool parseConfig(int argc, char** argv, Config& config) {
     else if (option == "--encoder") {
       if (!encoderName(value)) throw std::runtime_error("Encoder must be auto, x264, or an alphanumeric/underscore name");
       config.encoder = value;
+    } else if (option == "--codec") {
+      if (value != "h264" && value != "hevc" && value != "av1") throw std::runtime_error("--codec must be h264, hevc, or av1");
+      if (std::find(config.codecs.begin(), config.codecs.end(), value) != config.codecs.end())
+        throw std::runtime_error("--codec " + value + " given twice");
+      if (config.codecs.size() == 4) throw std::runtime_error("At most 4 --codec lanes");
+      config.codecs.push_back(value);
     } else if (option == "--ice-server") {
       if (config.ice_servers.size() == 8) throw std::runtime_error("At most 8 ICE servers");
       IceServer server;

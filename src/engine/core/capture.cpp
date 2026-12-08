@@ -118,6 +118,8 @@ struct Pipeline {
     cfg.fps = settings.fps;
     cfg.bitrate_bps = settings.start_bitrate;
     cfg.source_bgra = (format == PixelFormat::BGRA);
+    if (settings.codec == "hevc") cfg.codec = VideoCodec::hevc;
+    else if (settings.codec == "av1") cfg.codec = VideoCodec::av1;
     controller.open(cfg, std::move(on_ready));
   }
 

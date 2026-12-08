@@ -82,7 +82,7 @@ Target viewerTarget(const std::string& target) {
   const std::string query = target.substr(8);
   if (query.empty()) return {};
   Target result{Socket::stream, false, AudioFormat::none, true};
-  bool seen[5] = {};
+  bool seen[6] = {};
   int last = -1;
   for (size_t pos = 0;;) {
     const size_t amp = query.find('&', pos);
@@ -94,6 +94,9 @@ Target viewerTarget(const std::string& target) {
     else if (flag == "audio=1") { index = 3; result.audio = AudioFormat::opus; }
     else if (flag == "audio=pcm") { index = 3; result.audio = AudioFormat::pcm; }
     else if (flag == "video=0") index = 4;
+    else if (flag == "codec=h264") { index = 5; result.codec = VideoCodec::h264; }
+    else if (flag == "codec=hevc") { index = 5; result.codec = VideoCodec::hevc; }
+    else if (flag == "codec=av1") { index = 5; result.codec = VideoCodec::av1; }
     if (index < 0 || index <= last || seen[index]) return {};
     seen[index] = true;
     last = index;

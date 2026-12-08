@@ -256,6 +256,113 @@ export function h264Codec(bytes: Uint8Array): string {
   throw new RelayError('protocol_error', 'Keyframe is missing SPS');
 }
 
+/** Visits every NAL unit in an Annex B byte stream with its payload offset and first header byte. */
+function eachNal(bytes: Uint8Array, visit: (start: number, header: number) => boolean | void): void {
+  for (let i = 0; i + 3 < bytes.length; i++) {
+    let start = 0;
+    if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) start = i + 4;
+    else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) start = i + 3;
+    if (!start || start >= bytes.length) continue;
+    if (visit(start, bytes[start]) === false) return;
+    i = start;
+  }
+}
+
+/** Reads big-endian bits, enough for an HEVC profile_tier_level. */
+class BitReader {
+  private bit = 0;
+  private readonly bytes: Uint8Array;
+
+  constructor(bytes: Uint8Array) {
+    this.bytes = bytes;
+  }
+
+  read(count: number): number {
+    let value = 0;
+    for (let i = 0; i < count; i++) {
+      if (this.bit >= this.bytes.length * 8) throw new RelayError('protocol_error', 'Truncated bitstream');
+      value = (value << 1) | ((this.bytes[this.bit >> 3] >> (7 - (this.bit & 7))) & 1);
+      this.bit++;
+    }
+    return value;
+  }
+}
+
+/** Strips the 0x000003 emulation prevention bytes that wrap an RBSP. */
+function rbsp(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(bytes.length);
+  let length = 0, zeros = 0;
+  for (const byte of bytes) {
+    if (zeros >= 2 && byte === 3) {
+      zeros = 0;
+      continue;
+    }
+    out[length++] = byte;
+    zeros = byte === 0 ? zeros + 1 : 0;
+  }
+  return out.subarray(0, length);
+}
+
+/** Returns the WebCodecs `hvc1` codec string from the SPS profile_tier_level of an HEVC Annex B keyframe. */
+function hevcCodec(bytes: Uint8Array): string {
+  let sps: Uint8Array | undefined;
+  eachNal(bytes, (start, header) => {
+    if (((header >> 1) & 0x3f) === 33) {
+      sps = bytes.subarray(start + 2);
+      return false;
+    }
+  });
+  if (!sps) throw new RelayError('protocol_error', 'Keyframe is missing SPS');
+  try {
+    const reader = new BitReader(rbsp(sps));
+    reader.read(4); // sps_video_parameter_set_id
+    reader.read(3); // sps_max_sub_layers_minus1
+    reader.read(1); // sps_temporal_id_nesting_flag
+    const profileSpace = reader.read(2), tier = reader.read(1), profileIdc = reader.read(5);
+    const compatibility = reader.read(32) >>> 0;
+    // ISO/IEC 14496-15 annex E prints the compatibility flags bit-reversed.
+    let flags = 0;
+    for (let i = 0; i < 32; i++) if (compatibility & (1 << i)) flags |= 1 << (31 - i);
+    flags >>>= 0;
+    const constraints: number[] = [];
+    for (let i = 0; i < 6; i++) constraints.push(reader.read(8));
+    while (constraints.length && constraints.at(-1) === 0) constraints.pop();
+    const levelIdc = reader.read(8);
+    if (!profileIdc || !levelIdc) throw new RelayError('protocol_error', 'Invalid SPS profile');
+    const space = ['', 'A', 'B', 'C'][profileSpace];
+    const level = `${tier ? 'H' : 'L'}${levelIdc}`;
+    const constraint = constraints.map((byte) => byte.toString(16).toUpperCase()).join('.');
+    return `hvc1.${space}${profileIdc}.${flags.toString(16).toUpperCase()}.${level}${constraint ? `.${constraint}` : ''}`;
+  } catch {
+    // Some encoders write SPS fields this parser does not expect; the common Main profile defaults keep the stream playable.
+    return 'hvc1.1.6.L93.B0';
+  }
+}
+
+/**
+ * Returns the WebCodecs codec string for an Annex B keyframe by looking at the first parameter set it carries:
+ * `avc1.PPCCLL` for H.264 SPS/PPS and `hvc1...` for an HEVC VPS/SPS. AV1 OBU streams have no Annex B parameter
+ * sets and are not detected.
+ */
+export function videoCodecString(bytes: Uint8Array): string {
+  let codec: 'h264' | 'hevc' | undefined;
+  eachNal(bytes, (_, header) => {
+    const h264Type = header & 31;
+    if (h264Type === 7 || h264Type === 8) {
+      codec = 'h264';
+      return false;
+    }
+    const hevcType = (header >> 1) & 0x3f;
+    if (hevcType === 32 || hevcType === 33) {
+      codec = 'hevc';
+      return false;
+    }
+  });
+  if (codec === 'h264') return h264Codec(bytes);
+  if (codec === 'hevc') return hevcCodec(bytes);
+  throw new RelayError('protocol_error', 'Keyframe is missing parameter sets');
+}
+
 export interface SocketTarget { socket: 'watch' | 'stream' | 'take' | 'control'; clipboard: boolean; audio: 'opus' | 'pcm' | null; video: boolean }
 
 /** Parses `/control` or `/stream` with canonical query flags, returning null for unknown, repeated, reordered, or conflicting flags. */

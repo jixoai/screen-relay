@@ -54,7 +54,17 @@ struct SubscriberTracks {
 /** Outcome of one inbound mic packet. */
 enum class MicResult : uint8_t { accepted, dropped, invalid };
 
-/** Transport-independent shared stream broadcaster owning one CaptureEncoder for all viewers. */
+/** One independently encoded video lane: a capture pipeline, its encoder, and the viewers that decode its codec. */
+struct VideoLane {
+  CaptureSettings settings;
+  VideoCodec codec = VideoCodec::h264;
+  std::unique_ptr<CaptureEncoder> capture;
+  uint32_t generation = 0;
+  uint32_t last_sequence = 0;
+  uint64_t driver_id = 0;
+};
+
+/** Transport-independent shared stream broadcaster owning one CaptureEncoder per codec lane for all viewers. */
 class StreamHub {
  public:
   using WakeCallback = std::function<void()>;
@@ -76,6 +86,8 @@ class StreamHub {
     SubscriberRole role = SubscriberRole::watch;
     ViewerState state = ViewerState::disconnected;
     uint32_t generation = 0;
+    /** Index into lanes_ of the video lane this subscriber decodes. */
+    size_t lane = 0;
     uint32_t wire_sequence = 0;
     uint32_t last_sent_sequence = 0;
     uint64_t attached_us = 0;
@@ -100,6 +112,9 @@ class StreamHub {
     SubscriberSinks sinks;
   };
 
+  StreamHub(std::vector<CaptureSettings> settings, CaptureSourceFactory factory, WakeCallback wake,
+            EncoderFactories encoder_factories = {});
+  /** Single-lane convenience overload used by tests and single-codec callers. */
   StreamHub(CaptureSettings settings, CaptureSourceFactory factory, WakeCallback wake,
             EncoderFactories encoder_factories = {});
   ~StreamHub();
@@ -113,7 +128,7 @@ class StreamHub {
 
   /** Attaches a subscriber; a video subscriber starts capture or requests an IDR, and tracks.video = false starts it suspended. */
   std::shared_ptr<Subscriber> attach(SubscriberRole role, uint32_t viewer_generation, bool clipboard_notices,
-                                     SubscriberSinks sinks = {}, Tracks tracks = {});
+                                     SubscriberSinks sinks = {}, Tracks tracks = {}, VideoCodec codec = VideoCodec::h264);
   /** Detaches a subscriber; seamlessly hands off flow control or transitions streaming -> idle when empty. */
   void detach(uint64_t subscriber_id);
 
@@ -195,12 +210,16 @@ class StreamHub {
   void reconcileAudioOutput();
   /** Runs resumeVideo with the given timestamp, so a new subscriber waits for its first IDR from the moment it attached. */
   void resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t now);
-  bool onFrame(std::shared_ptr<const EncodedFrame> frame);
-  void onCursor(uint32_t encoder_gen, CursorImage&& cursor);
+  bool onFrame(size_t lane, std::shared_ptr<const EncodedFrame> frame);
+  VideoLane& laneFor(const Subscriber& sub);
+  const VideoLane& laneFor(const Subscriber& sub) const;
+  /** Resolves a requested codec to the lane that owns it, falling back to the first lane. */
+  size_t laneIndexFor(VideoCodec codec) const;
+  void onCursor(size_t lane, uint32_t encoder_gen, CursorImage&& cursor);
   void resetVideoLocked(Subscriber& sub);
-  uint64_t driverIdLocked(uint64_t now_us) const;
+  uint64_t driverIdLocked(size_t lane, uint64_t now_us) const;
   void dropUnsentLocked(Subscriber& sub);
-  void pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
+  void pushDriverFlowLocked(size_t lane, uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
                             uint64_t& bitrate, bool& paused, uint64_t& admit_until, bool& should_push) const;
 
   /** Post-exit video decision carried out after the caller releases the lock. */
@@ -214,18 +233,15 @@ class StreamHub {
     bool paused = false, push_flow = false;
   };
   /** Decides under the lock whether a subscriber exit ends video or hands the driver to the remaining video subscribers. */
-  VideoExit videoExitLocked(uint64_t now_us, uint64_t prev_driver);
+  VideoExit videoExitLocked(size_t lane, uint64_t now_us, uint64_t prev_driver);
   /** Applies a VideoExit after the lock is released: endSession, or acknowledge plus setFlowControl. */
-  void applyVideoExit(const VideoExit& exit);
+  void applyVideoExit(size_t lane, const VideoExit& exit);
 
   CaptureSettings settings_;
   WakeCallback wake_;
-  CaptureEncoder capture_;
+  std::vector<std::unique_ptr<VideoLane>> lanes_;
   mutable std::mutex mutex_;
   HubState state_ = HubState::stopped;
-  uint32_t encoder_generation_ = 0;
-  uint32_t last_encoder_seq_ = 0;
-  uint64_t active_driver_id_ = 0;
   uint64_t last_non_controller_idr_us_ = 0;
   uint64_t next_subscriber_id_ = 0;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

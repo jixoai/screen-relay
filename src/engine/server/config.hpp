@@ -19,6 +19,8 @@ struct Config {
   bool proxy = false, insecure_local = false, check = false;
   bool audio_output = true, mic = true, audio_attached = false;
   AudioPolicy audio_policy;
+  /** Video lanes to encode concurrently, one per --codec flag. */
+  std::vector<std::string> codecs;
   std::vector<std::string> allowed_origins;
   std::vector<IceServer> ice_servers;
 };

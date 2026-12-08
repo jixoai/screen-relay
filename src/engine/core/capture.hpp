@@ -44,6 +44,7 @@ struct CaptureSettings {
   uint64_t start_bitrate = 8000000;
   uint64_t max_bitrate = 40000000;
   std::string encoder = "auto";
+  std::string codec = "h264";
 };
 
 /** Runs screen capture and H.264 encoding on a worker thread, publishing immutable frames to a callback. */

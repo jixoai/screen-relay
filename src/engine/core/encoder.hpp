@@ -67,7 +67,13 @@ struct EncodeResult {
   std::string error;
 };
 
-/** Parameters shared across all H.264 encoder backends. */
+/** Video codec carried by an encoder. */
+enum class VideoCodec : uint8_t { h264, hevc, av1 };
+
+/** Returns a stable lowercase name for a VideoCodec value. */
+const char* videoCodecName(VideoCodec codec);
+
+/** Parameters shared across encoder backends. */
 struct EncoderConfig {
   std::string preference = "auto";
   int width = 0;
@@ -75,6 +81,7 @@ struct EncoderConfig {
   unsigned fps = 60;
   uint64_t bitrate_bps = 8000000;
   bool source_bgra = true;
+  VideoCodec codec = VideoCodec::h264;
 };
 
 /** Callback invoked when an asynchronous encoder finishes a frame. */
@@ -86,6 +93,7 @@ class VideoEncoder {
   virtual ~VideoEncoder() = default;
   virtual const std::string& name() const = 0;
   virtual bool hardware() const = 0;
+  virtual VideoCodec codec() const { return VideoCodec::h264; }
   virtual TransferTier transferTier() const { return hardware() ? TransferTier::full_upload : TransferTier::software; }
   virtual EncoderInput inputFormat() const = 0;
   /** Maximum number of frames accepted before waiting for completed output. */
@@ -98,6 +106,11 @@ class VideoEncoder {
   virtual bool submit(const EncodeRequest& req, std::string& error) = 0;
   /** Drains completed frames; when wait is true, blocks until at least one completes or none remain. */
   virtual bool poll(std::vector<EncodeResult>& out, bool wait) = 0;
+  /** Signals end of stream and collects frames the encoder still held; used by the startup probe. */
+  virtual bool drain(std::vector<EncodeResult>& out) {
+    (void)out;
+    return false;
+  }
   /** Waits for all in-flight frames to finish and appends them to out in submission order. */
   virtual void flush(std::vector<EncodeResult>& out) = 0;
   /** Resets codec state after a transient failure or session boundary. */
@@ -106,6 +119,8 @@ class VideoEncoder {
 
 /** Returns true if an Annex B byte stream contains at least one NAL unit of the given 5-bit type. */
 bool hasNalUnit(const std::vector<uint8_t>& annex_b, uint8_t nal_type);
+/** HEVC variant: the NAL type is the 6-bit field of a 2-byte NAL header. */
+bool hasHevcNalUnit(const std::vector<uint8_t>& annex_b, uint8_t nal_type);
 
 /** Extracts the 6-hex-character H.264 profile-level-id from an SPS NAL in annex_b, or empty if absent. */
 std::string extractProfileLevelId(const std::vector<uint8_t>& annex_b);

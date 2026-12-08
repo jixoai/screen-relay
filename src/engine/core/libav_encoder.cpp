@@ -51,6 +51,23 @@ constexpr Candidate candidates[] = {
 #endif
 };
 
+/** Candidate encoders for codecs VideoToolbox does not encode, in priority order. */
+const std::vector<Candidate>& codecCandidates(VideoCodec codec) {
+  static const std::vector<Candidate> h264(std::begin(candidates), std::end(candidates));
+  static const std::vector<Candidate> hevc = {
+      {"libx265", AV_HWDEVICE_TYPE_NONE, false, "preset=ultrafast:repeat-headers=1:bframes=0", nullptr},
+  };
+  static const std::vector<Candidate> av1 = {
+      {"libsvtav1", AV_HWDEVICE_TYPE_NONE, false, "preset=13:svtav1-params=pred-struct=0\\:scd=0", nullptr},
+  };
+  switch (codec) {
+    case VideoCodec::h264: return h264;
+    case VideoCodec::hevc: return hevc;
+    case VideoCodec::av1: return av1;
+  }
+  return h264;
+}
+
 /** Computes a low-latency VBV buffer size in bits with enough headroom for keyframes at high frame rates. */
 int libavVbvBufferBits(uint64_t bitrate, unsigned fps) {
   const uint64_t per_frame_window = 4 * bitrate / std::max(1u, fps);
@@ -101,6 +118,7 @@ class LibavEncoder final : public VideoEncoder {
     closeCodec();
     for (AVFrame*& slot : slots_) av_frame_free(&slot);
     av_frame_free(&upload_);
+    av_frame_free(&planar_frame_);
     av_packet_free(&packet_);
     av_buffer_unref(&device_);
   }
@@ -112,6 +130,9 @@ class LibavEncoder final : public VideoEncoder {
       return false;
     }
     format_ = AV_PIX_FMT_NV12;
+    // Some encoders (SVT-AV1) only accept planar YUV420P; capture still writes NV12 and the worker converts.
+    planar_ = !codecSupportsPixelFormat(codec, AV_PIX_FMT_NV12) &&
+              codecSupportsPixelFormat(codec, AV_PIX_FMT_YUV420P);
     if (allocate() && openWithFallback(error)) return startCodec();
     closeCodec();
     if (config_.source_bgra && codecSupportsPixelFormat(codec, AV_PIX_FMT_BGR0)) {
@@ -123,7 +144,8 @@ class LibavEncoder final : public VideoEncoder {
   }
 
   const std::string& name() const override { return name_; }
-  bool hardware() const override { return true; }
+  VideoCodec codec() const override { return actual_codec_; }
+  bool hardware() const override { return candidate_ && candidate_->upload != AV_HWDEVICE_TYPE_NONE; }
   TransferTier transferTier() const override { return TransferTier::full_upload; }
   EncoderInput inputFormat() const override { return format_ == AV_PIX_FMT_NV12 ? EncoderInput::nv12 : EncoderInput::bgra; }
   unsigned maxInflight() const override { return slot_count; }
@@ -205,6 +227,29 @@ class LibavEncoder final : public VideoEncoder {
       out.push_back(std::move(ready_.front()));
       ready_.pop_front();
     }
+  }
+
+  bool drain(std::vector<EncodeResult>& out) override {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait(lock, [this] { return inflight_ == 0 || stopping_ || !open_; });
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_ || !context_) return false;
+    if (avcodec_send_frame(context_, nullptr) < 0) return false;
+    EncodeResult result;
+    result.status = EncodeStatus::encoded;
+    while (true) {
+      const int code = avcodec_receive_packet(context_, packet_);
+      if (code == AVERROR_EOF) break;
+      if (code < 0) break;
+      result.annex_b.insert(result.annex_b.end(), packet_->data, packet_->data + packet_->size);
+      result.keyframe |= (packet_->flags & AV_PKT_FLAG_KEY) != 0;
+      av_packet_unref(packet_);
+    }
+    if (result.annex_b.empty()) return false;
+    out.push_back(std::move(result));
+    return true;
   }
 
   bool reset(std::string& error) override {
@@ -324,6 +369,16 @@ class LibavEncoder final : public VideoEncoder {
     }
 
     AVFrame* input = job.frame;
+    if (planar_) {
+      if (!planar_frame_ && !(planar_frame_ = av_frame_alloc())) return finish(EncodeStatus::failed, "out of memory");
+      av_frame_unref(planar_frame_);
+      planar_frame_->format = AV_PIX_FMT_YUV420P;
+      planar_frame_->width = config_.width;
+      planar_frame_->height = config_.height;
+      if (av_frame_get_buffer(planar_frame_, 0) < 0) return finish(EncodeStatus::failed, "out of memory");
+      nv12ToPlanar(job.frame, planar_frame_);
+      input = planar_frame_;
+    }
     if (context_->hw_frames_ctx) {
       if (!upload_ && !(upload_ = av_frame_alloc())) return finish(EncodeStatus::failed, "out of memory");
       av_frame_unref(upload_);
@@ -413,6 +468,24 @@ class LibavEncoder final : public VideoEncoder {
     }
   }
 
+  /** Splits NV12's interleaved chroma into the planar YUV420P layout SVT-AV1 requires. */
+  void nv12ToPlanar(const AVFrame* src, AVFrame* dst) const {
+    const int width = config_.width, height = config_.height;
+    for (int y = 0; y < height; ++y) {
+      std::memcpy(dst->data[0] + size_t(y) * size_t(dst->linesize[0]),
+                  src->data[0] + size_t(y) * size_t(src->linesize[0]), size_t(width));
+    }
+    for (int y = 0; y < height / 2; ++y) {
+      uint8_t* u = dst->data[1] + size_t(y) * size_t(dst->linesize[1]);
+      uint8_t* v = dst->data[2] + size_t(y) * size_t(dst->linesize[2]);
+      const uint8_t* row = src->data[1] + size_t(y) * size_t(src->linesize[1]);
+      for (int x = 0; x < width / 2; ++x) {
+        u[x] = row[2 * x];
+        v[x] = row[2 * x + 1];
+      }
+    }
+  }
+
   void closeCodec() { avcodec_free_context(&context_); }
 
   bool openCodec(const char* options, std::string& error) {
@@ -422,6 +495,9 @@ class LibavEncoder final : public VideoEncoder {
       error = "not built into libavcodec";
       return false;
     }
+    actual_codec_ = codec->id == AV_CODEC_ID_HEVC  ? VideoCodec::hevc
+                  : codec->id == AV_CODEC_ID_AV1   ? VideoCodec::av1
+                                                   : VideoCodec::h264;
     context_ = avcodec_alloc_context3(codec);
     if (!context_) {
       error = "out of memory";
@@ -431,7 +507,7 @@ class LibavEncoder final : public VideoEncoder {
     context_->height = config_.height;
     context_->time_base = AVRational{1, 1000000};
     context_->framerate = AVRational{int(config_.fps), 1};
-    context_->pix_fmt = format_;
+    context_->pix_fmt = planar_ ? AV_PIX_FMT_YUV420P : format_;
     context_->max_b_frames = 0;
     context_->gop_size = candidate_ && candidate_->upload == AV_HWDEVICE_TYPE_VAAPI ? INT16_MAX : INT_MAX;
     context_->keyint_min = INT_MAX;
@@ -439,6 +515,13 @@ class LibavEncoder final : public VideoEncoder {
     context_->flags2 |= AV_CODEC_FLAG2_FAST;
     context_->bit_rate = context_->rc_max_rate = int64_t(bitrate_);
     context_->rc_buffer_size = libavVbvBufferBits(bitrate_, config_.fps);
+    // SVT-AV1 rejects max bitrate outside CRF mode and CBR with an intra-only GOP, so it runs VBR with a finite GOP.
+    if (actual_codec_ == VideoCodec::av1) {
+      context_->gop_size = int(config_.fps) * 4;
+      context_->keyint_min = 1;
+      context_->rc_max_rate = 0;
+      context_->rc_buffer_size = 0;
+    }
     context_->color_range = AVCOL_RANGE_MPEG;
     context_->colorspace = AVCOL_SPC_BT709;
     context_->color_primaries = AVCOL_PRI_BT709;
@@ -520,6 +603,7 @@ class LibavEncoder final : public VideoEncoder {
     std::memset(frame->data[1], 128, size_t(frame->linesize[1]) * size_t(config_.height / 2));
   }
 
+  VideoCodec actual_codec_ = VideoCodec::h264;
   const Candidate* candidate_ = nullptr;
   std::string name_;
   EncoderConfig config_;
@@ -531,6 +615,8 @@ class LibavEncoder final : public VideoEncoder {
   AVCodecContext* context_ = nullptr;
   std::array<AVFrame*, slot_count> slots_{};
   AVFrame* upload_ = nullptr;
+  AVFrame* planar_frame_ = nullptr;
+  bool planar_ = false;
   AVPacket* packet_ = nullptr;
   bool open_ = false;
   int pending_slot_ = -1;
@@ -548,16 +634,17 @@ class LibavEncoder final : public VideoEncoder {
 
 std::unique_ptr<VideoEncoder> createLibavEncoder(const EncoderConfig& config, EncoderReadyCallback on_ready, std::string& error) {
   av_log_set_level(AV_LOG_FATAL);
+  const auto& pool = codecCandidates(config.codec);
   if (config.preference != "auto") {
     const Candidate* known = nullptr;
-    for (const auto& candidate : candidates) {
+    for (const auto& candidate : pool) {
       if (config.preference == candidate.name) known = &candidate;
     }
     auto enc = std::make_unique<LibavEncoder>(known, config.preference, config, std::move(on_ready));
     if (enc->init(error)) return enc;
     return nullptr;
   }
-  for (const auto& candidate : candidates) {
+  for (const auto& candidate : pool) {
     if (hardwareEncoderCoolingDown(candidate.name)) continue;
     std::string reason;
     auto enc = std::make_unique<LibavEncoder>(&candidate, candidate.name, config, on_ready);

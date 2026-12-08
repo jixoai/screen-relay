@@ -47,21 +47,42 @@ const char* viewerStateName(ViewerState state) {
   return "unknown";
 }
 
+StreamHub::StreamHub(std::vector<CaptureSettings> settings, CaptureSourceFactory factory, WakeCallback wake,
+                     EncoderFactories encoder_factories)
+    : settings_(settings.empty() ? CaptureSettings{} : settings.front()), wake_(std::move(wake)) {
+  if (settings.empty()) settings.emplace_back();
+  for (size_t lane = 0; lane < settings.size(); ++lane) {
+    auto entry = std::make_unique<VideoLane>();
+    entry->settings = settings[lane];
+    entry->codec = entry->settings.codec == "hevc"  ? VideoCodec::hevc
+                 : entry->settings.codec == "av1"   ? VideoCodec::av1
+                                                    : VideoCodec::h264;
+    // Each lane owns a capture source so the hardware encodes both codecs concurrently.
+    CaptureSourceFactory lane_factory = factory;
+    EncoderFactories lane_factories = encoder_factories;
+    entry->capture = std::make_unique<CaptureEncoder>(
+        [this, lane](std::shared_ptr<const EncodedFrame> frame) { return onFrame(lane, std::move(frame)); },
+        entry->settings, std::move(lane_factory),
+        [this, lane](uint32_t gen, CursorImage&& cursor) { onCursor(lane, gen, std::move(cursor)); },
+        std::move(lane_factories));
+    lanes_.push_back(std::move(entry));
+  }
+}
+
 StreamHub::StreamHub(CaptureSettings settings, CaptureSourceFactory factory, WakeCallback wake,
                      EncoderFactories encoder_factories)
-    : settings_(std::move(settings)), wake_(std::move(wake)),
-      capture_([this](std::shared_ptr<const EncodedFrame> frame) { return onFrame(std::move(frame)); },
-               settings_, std::move(factory),
-               [this](uint32_t gen, CursorImage&& cursor) { onCursor(gen, std::move(cursor)); },
-               std::move(encoder_factories)) {}
+    : StreamHub(std::vector<CaptureSettings>{std::move(settings)}, std::move(factory), std::move(wake),
+                std::move(encoder_factories)) {}
 
 StreamHub::~StreamHub() { stop(); }
 
 bool StreamHub::start(std::string& error) {
-  if (!capture_.start(error)) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state_ = HubState::failed;
-    return false;
+  for (auto& lane : lanes_) {
+    if (!lane->capture->start(error)) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state_ = HubState::failed;
+      return false;
+    }
   }
   std::lock_guard<std::mutex> lock(mutex_);
   state_ = HubState::idle;
@@ -70,13 +91,15 @@ bool StreamHub::start(std::string& error) {
 
 void StreamHub::stop() {
   stopAudio();
-  uint32_t old_gen = 0;
+  std::vector<uint32_t> old_gens;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    old_gen = state_ == HubState::streaming ? encoder_generation_ : 0;
-    encoder_generation_ = 0;
-    last_encoder_seq_ = 0;
-    active_driver_id_ = 0;
+    for (auto& lane : lanes_) {
+      old_gens.push_back(lane->generation);
+      lane->generation = 0;
+      lane->last_sequence = 0;
+      lane->driver_id = 0;
+    }
     last_non_controller_idr_us_ = 0;
     for (auto& sub : subscribers_) {
       sub->state = ViewerState::disconnected;
@@ -86,8 +109,25 @@ void StreamHub::stop() {
     subscribers_.clear();
     state_ = HubState::stopped;
   }
-  if (old_gen) capture_.endSession(old_gen);
-  capture_.stop();
+  for (size_t lane = 0; lane < lanes_.size(); ++lane) {
+    if (lane < old_gens.size() && old_gens[lane]) lanes_[lane]->capture->endSession(old_gens[lane]);
+    lanes_[lane]->capture->stop();
+  }
+}
+
+VideoLane& StreamHub::laneFor(const Subscriber& sub) {
+  return *lanes_[std::min(sub.lane, lanes_.size() - 1)];
+}
+
+const VideoLane& StreamHub::laneFor(const Subscriber& sub) const {
+  return *lanes_[std::min(sub.lane, lanes_.size() - 1)];
+}
+
+size_t StreamHub::laneIndexFor(VideoCodec codec) const {
+  for (size_t lane = 0; lane < lanes_.size(); ++lane) {
+    if (lanes_[lane]->codec == codec) return lane;
+  }
+  return 0;
 }
 
 void StreamHub::resetVideoLocked(Subscriber& sub) {
@@ -98,14 +138,14 @@ void StreamHub::resetVideoLocked(Subscriber& sub) {
   sub.wire_to_encoder_seq.clear();
 }
 
-uint64_t StreamHub::driverIdLocked(uint64_t now_us) const {
+uint64_t StreamHub::driverIdLocked(size_t lane, uint64_t now_us) const {
   uint64_t healthy_rtc_controller = 0;
   uint64_t healthy_streaming_watch = 0;
   uint64_t healthy_watch = 0;
   uint64_t fallback_rtc = 0;
   uint64_t fallback_watch = 0;
   for (const auto& sub : subscribers_) {
-    if (!sub || !videoActive(sub->state) || sub->failed) continue;
+    if (!sub || sub->lane != lane || !videoActive(sub->state) || sub->failed) continue;
     if (sub->sinks.frame) {
       if (!healthy_rtc_controller && healthyRtcController(*sub, now_us)) healthy_rtc_controller = sub->id;
       if (!fallback_rtc) fallback_rtc = sub->id;
@@ -147,13 +187,15 @@ void StreamHub::dropUnsentLocked(Subscriber& sub) {
   }
 }
 
-void StreamHub::pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen, unsigned& window,
-                                     uint64_t& bitrate, bool& paused, uint64_t& admit_until, bool& should_push) const {
+void StreamHub::pushDriverFlowLocked(size_t lane, uint64_t now_us, uint64_t driver_id, uint32_t& enc_gen,
+                                     unsigned& window, uint64_t& bitrate, bool& paused, uint64_t& admit_until,
+                                     bool& should_push) const {
   should_push = false;
-  if (state_ != HubState::streaming || !encoder_generation_ || !driver_id) return;
+  const auto& target_lane = *lanes_[lane];
+  if (state_ != HubState::streaming || !target_lane.generation || !driver_id) return;
   for (const auto& sub : subscribers_) {
     if (sub->id != driver_id) continue;
-    enc_gen = encoder_generation_;
+    enc_gen = target_lane.generation;
     if (sub->sinks.frame && !healthyRtcController(*sub, now_us)) {
       window = 4;
       bitrate = settings_.start_bitrate;
@@ -173,52 +215,61 @@ void StreamHub::pushDriverFlowLocked(uint64_t now_us, uint64_t driver_id, uint32
   }
 }
 
-StreamHub::VideoExit StreamHub::videoExitLocked(uint64_t now_us, uint64_t prev_driver) {
+StreamHub::VideoExit StreamHub::videoExitLocked(size_t lane, uint64_t now_us, uint64_t prev_driver) {
   VideoExit exit;
+  auto& target = *lanes_[lane];
   bool video_remains = false;
   for (const auto& other : subscribers_) {
-    if (other && videoActive(other->state)) {
+    if (other && other->lane == lane && videoActive(other->state)) {
       video_remains = true;
       break;
     }
   }
   if (!video_remains) {
-    if (state_ == HubState::streaming) {
-      exit.end_generation = encoder_generation_;
+    if (target.generation) {
+      exit.end_generation = target.generation;
       exit.end_session = true;
-      state_ = HubState::idle;
-      active_driver_id_ = 0;
+      target.generation = 0;
+      target.last_sequence = 0;
+      target.driver_id = 0;
     }
+    bool any_other_lane = false;
+    for (const auto& other : subscribers_) {
+      if (other && videoActive(other->state)) any_other_lane = true;
+    }
+    if (!any_other_lane && state_ == HubState::streaming) state_ = HubState::idle;
     return exit;
   }
-  const uint64_t next_driver = driverIdLocked(now_us);
-  active_driver_id_ = next_driver;
-  if (next_driver != prev_driver && last_encoder_seq_ > 0) {
-    exit.ack_generation = encoder_generation_;
-    exit.ack_sequence = last_encoder_seq_;
+  const uint64_t next_driver = driverIdLocked(lane, now_us);
+  target.driver_id = next_driver;
+  if (next_driver != prev_driver && target.last_sequence > 0) {
+    exit.ack_generation = target.generation;
+    exit.ack_sequence = target.last_sequence;
   }
-  pushDriverFlowLocked(now_us, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
+  pushDriverFlowLocked(lane, now_us, next_driver, exit.flow_generation, exit.window, exit.bitrate, exit.paused,
                        exit.admit_until, exit.push_flow);
   return exit;
 }
 
-void StreamHub::applyVideoExit(const VideoExit& exit) {
+void StreamHub::applyVideoExit(size_t lane, const VideoExit& exit) {
+  auto& capture = *lanes_[lane]->capture;
   if (exit.end_session) {
-    if (exit.end_generation) capture_.endSession(exit.end_generation);
+    if (exit.end_generation) capture.endSession(exit.end_generation);
     return;
   }
   if (exit.ack_generation && exit.ack_sequence) {
-    capture_.acknowledge(exit.ack_generation, exit.ack_sequence);
+    capture.acknowledge(exit.ack_generation, exit.ack_sequence);
   }
   if (exit.push_flow) {
-    capture_.setFlowControl(exit.flow_generation, exit.window, exit.bitrate, exit.paused, exit.admit_until);
+    capture.setFlowControl(exit.flow_generation, exit.window, exit.bitrate, exit.paused, exit.admit_until);
   }
 }
 
 std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, uint32_t viewer_generation,
                                                          bool clipboard_notices, SubscriberSinks sinks,
-                                                         Tracks tracks) {
+                                                         Tracks tracks, VideoCodec codec) {
   auto sub = std::make_shared<Subscriber>();
+  sub->lane = laneIndexFor(codec);
   sub->role = role;
   sub->state = ViewerState::suspended;
   sub->generation = viewer_generation;
@@ -242,43 +293,48 @@ std::shared_ptr<StreamHub::Subscriber> StreamHub::attach(SubscriberRole role, ui
 
 void StreamHub::detach(uint64_t subscriber_id) {
   VideoExit exit;
+  size_t exit_lane = 0;
   bool had_audio = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t now = steadyMicros();
-    const uint64_t prev_driver = active_driver_id_;
     for (auto it = subscribers_.begin(); it != subscribers_.end(); ++it) {
       if ((*it)->id != subscriber_id) continue;
+      const size_t lane = (*it)->lane;
+      const uint64_t prev_driver = lanes_[lane]->driver_id;
       if (videoActive((*it)->state)) dropUnsentLocked(**it);
       had_audio = (*it)->audio != AudioFormat::none;
       (*it)->state = ViewerState::disconnected;
       resetVideoLocked(**it);
       (*it)->sinks = {};
       subscribers_.erase(it);
-      exit = videoExitLocked(now, prev_driver);
+      exit_lane = lane;
+      exit = videoExitLocked(lane, now, prev_driver);
       break;
     }
   }
-  applyVideoExit(exit);
+  applyVideoExit(exit_lane, exit);
   if (had_audio) reconcileAudioOutput();
 }
 
 void StreamHub::suspendVideo(const std::shared_ptr<Subscriber>& sub) {
   if (!sub) return;
   VideoExit exit;
+  size_t exit_lane = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sub->state != ViewerState::awaiting_idr && sub->state != ViewerState::streaming) return;
     const uint64_t now = steadyMicros();
-    const uint64_t prev_driver = active_driver_id_;
+    exit_lane = sub->lane;
+    const uint64_t prev_driver = lanes_[exit_lane]->driver_id;
     dropUnsentLocked(*sub);
     resetVideoLocked(*sub);
     sub->last_write_cursor = false;
     sub->flow.last_encoded = sub->wire_sequence;
     sub->state = ViewerState::suspended;
-    exit = videoExitLocked(now, prev_driver);
+    exit = videoExitLocked(exit_lane, now, prev_driver);
   }
-  applyVideoExit(exit);
+  applyVideoExit(exit_lane, exit);
 }
 
 void StreamHub::resumeVideo(const std::shared_ptr<Subscriber>& sub) { resumeVideoAt(sub, steadyMicros()); }
@@ -293,48 +349,54 @@ void StreamHub::resumeVideoAt(const std::shared_ptr<Subscriber>& sub, uint64_t n
   uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
   bool paused = false, push_flow = false;
 
+  size_t lane_index = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sub->state != ViewerState::suspended) return;
     if (state_ != HubState::idle && state_ != HubState::streaming) return;
-    const uint64_t prev_driver = active_driver_id_;
+    lane_index = sub->lane;
+    auto& lane = *lanes_[lane_index];
+    const uint64_t prev_driver = lane.driver_id;
     sub->state = ViewerState::awaiting_idr;
     sub->awaiting_idr_since_us = now;
     sub->keyframe_requested_us = now;
-    const uint64_t next_driver = driverIdLocked(now);
-    active_driver_id_ = next_driver;
-    if (state_ == HubState::idle) {
+    const uint64_t next_driver = driverIdLocked(lane_index, now);
+    lane.driver_id = next_driver;
+    if (lane.generation) {
       state_ = HubState::streaming;
-      enc_gen = nextNonZero(encoder_generation_);
-      last_encoder_seq_ = 0;
-      start_session = true;
-    } else {
-      enc_gen = encoder_generation_;
+      enc_gen = lane.generation;
       request_idr = true;
-      if (next_driver != prev_driver && last_encoder_seq_ > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+      if (next_driver != prev_driver && lane.last_sequence > 0) {
+        ack_enc_gen = lane.generation;
+        ack_enc_seq = lane.last_sequence;
       }
+    } else {
+      state_ = HubState::streaming;
+      enc_gen = nextNonZero(lane.generation);
+      lane.last_sequence = 0;
+      start_session = true;
     }
-    pushDriverFlowLocked(now, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
+    pushDriverFlowLocked(lane_index, now, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
   }
 
+  auto& capture = *lanes_[lane_index]->capture;
   if (start_session) {
-    capture_.beginSession(enc_gen);
+    capture.beginSession(enc_gen);
   } else {
     if (ack_enc_gen && ack_enc_seq) {
-      capture_.acknowledge(ack_enc_gen, ack_enc_seq);
+      capture.acknowledge(ack_enc_gen, ack_enc_seq);
     }
     if (request_idr) {
-      capture_.requestKeyframe();
+      capture.requestKeyframe();
     }
   }
   if (push_flow) {
-    capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
+    capture.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
   }
 }
 
-bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
+bool StreamHub::onFrame(size_t lane_index, std::shared_ptr<const EncodedFrame> frame) {
+  VideoLane& lane = *lanes_[lane_index];
   bool ack_now = false;
   uint32_t ack_gen = 0, ack_seq = 0;
   uint32_t flow_gen = 0;
@@ -346,22 +408,22 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ != HubState::streaming || frame->generation != encoder_generation_) return false;
+    if (state_ != HubState::streaming || frame->generation != lane.generation) return false;
     const uint64_t now = steadyMicros();
-    const uint64_t prev_driver = active_driver_id_;
-    const uint64_t driver_id = driverIdLocked(now);
+    const uint64_t prev_driver = lane.driver_id;
+    const uint64_t driver_id = driverIdLocked(lane_index, now);
     if (driver_id != prev_driver) {
-      active_driver_id_ = driver_id;
-      ack_now = last_encoder_seq_ > 0;
+      lane.driver_id = driver_id;
+      ack_now = lane.last_sequence > 0;
       ack_gen = frame->generation;
-      ack_seq = last_encoder_seq_;
-      pushDriverFlowLocked(now, driver_id, flow_gen, window, bitrate, paused, admit_until, push_flow);
+      ack_seq = lane.last_sequence;
+      pushDriverFlowLocked(lane_index, now, driver_id, flow_gen, window, bitrate, paused, admit_until, push_flow);
     }
 
-    last_encoder_seq_ = frame->sequence;
+    lane.last_sequence = frame->sequence;
     bool driver_enqueued = false;
     for (auto& sub : subscribers_) {
-      if (!sub || !videoActive(sub->state) || sub->failed) continue;
+      if (!sub || sub->lane != lane_index || !videoActive(sub->state) || sub->failed) continue;
       if (sub->sinks.frame) {
         if (sub->state == ViewerState::awaiting_idr) {
           if (!frame->keyframe) continue;
@@ -413,20 +475,21 @@ bool StreamHub::onFrame(std::shared_ptr<const EncodedFrame> frame) {
   }
 
   for (const auto& [sink, generation, sequence] : rtc_deliveries) sink(frame, generation, sequence);
-  if (ack_now) capture_.acknowledge(ack_gen, ack_seq);
-  if (push_flow) capture_.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
+  auto& capture = *lane.capture;
+  if (ack_now) capture.acknowledge(ack_gen, ack_seq);
+  if (push_flow) capture.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
   if (notify_ws && wake_) wake_();
   return true;
 }
 
-void StreamHub::onCursor(uint32_t encoder_gen, CursorImage&& cursor) {
+void StreamHub::onCursor(size_t lane_index, uint32_t encoder_gen, CursorImage&& cursor) {
   std::vector<std::pair<uint32_t, decltype(SubscriberSinks::cursor)>> rtc_deliveries;
   bool notify_ws = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ != HubState::streaming || encoder_gen != encoder_generation_) return;
+    if (state_ != HubState::streaming || encoder_gen != lanes_[lane_index]->generation) return;
     for (auto& sub : subscribers_) {
-      if (!sub || !videoActive(sub->state) || sub->failed) continue;
+      if (!sub || sub->lane != lane_index || !videoActive(sub->state) || sub->failed) continue;
       if (sub->sinks.frame) {
         if (sub->sinks.cursor) rtc_deliveries.emplace_back(sub->generation, sub->sinks.cursor);
       } else {
@@ -465,6 +528,7 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
   unsigned window = 1;
   uint64_t bitrate = settings_.start_bitrate, admit_until = 0;
   bool paused = false, push_flow = false, request_idr = false;
+  size_t lane_index_for_exit = 0;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -491,35 +555,40 @@ void StreamHub::updateFlow(const std::shared_ptr<Subscriber>& sub, uint64_t now_
         request_idr = true;
       }
     }
-    const uint64_t next_driver = driverIdLocked(now_us);
-    if (next_driver != active_driver_id_) {
-      active_driver_id_ = next_driver;
-      if (state_ == HubState::streaming && last_encoder_seq_ > 0) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+    const size_t lane_index = std::min(sub->lane, lanes_.size() - 1);
+    auto& lane = *lanes_[lane_index];
+    const uint64_t next_driver = driverIdLocked(lane_index, now_us);
+    if (next_driver != lane.driver_id) {
+      lane.driver_id = next_driver;
+      if (state_ == HubState::streaming && lane.last_sequence > 0) {
+        ack_enc_gen = lane.generation;
+        ack_enc_seq = lane.last_sequence;
       }
-      pushDriverFlowLocked(now_us, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
-    } else if (sub->id == active_driver_id_) {
+      pushDriverFlowLocked(lane_index, now_us, next_driver, enc_gen, window, bitrate, paused, admit_until, push_flow);
+    } else if (sub->id == lane.driver_id) {
       if (sub->sinks.frame && !healthyRtcController(*sub, now_us) && state_ == HubState::streaming) {
-        ack_enc_gen = encoder_generation_;
-        ack_enc_seq = last_encoder_seq_;
+        ack_enc_gen = lane.generation;
+        ack_enc_seq = lane.last_sequence;
       }
-      pushDriverFlowLocked(now_us, active_driver_id_, enc_gen, window, bitrate, paused, admit_until, push_flow);
+      pushDriverFlowLocked(lane_index, now_us, lane.driver_id, enc_gen, window, bitrate, paused, admit_until, push_flow);
     }
+    lane_index_for_exit = lane_index;
   }
 
+  auto& capture = *lanes_[lane_index_for_exit]->capture;
   if (ack_enc_gen && ack_enc_seq) {
-    capture_.acknowledge(ack_enc_gen, ack_enc_seq);
+    capture.acknowledge(ack_enc_gen, ack_enc_seq);
   }
   if (push_flow) {
-    capture_.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
+    capture.setFlowControl(enc_gen, window, bitrate, paused, admit_until);
   }
-  if (request_idr) capture_.requestKeyframe();
+  if (request_idr) capture.requestKeyframe();
 }
 
 bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t viewer_generation, uint32_t sequence,
                             uint64_t now_us, uint64_t wait_us) {
   bool accepted = false;
+  size_t lane_index_for_exit = 0;
   uint32_t ack_enc_gen = 0, ack_enc_seq = 0;
   uint32_t flow_gen = 0;
   unsigned window = 1;
@@ -543,32 +612,36 @@ bool StreamHub::acknowledge(const std::shared_ptr<Subscriber>& sub, uint32_t vie
         mapped = sub->wire_to_encoder_seq.front().second;
         sub->wire_to_encoder_seq.pop_front();
       }
-      const uint64_t next_driver = driverIdLocked(now_us);
-      if (next_driver != active_driver_id_) {
-        active_driver_id_ = next_driver;
-        if (state_ == HubState::streaming && last_encoder_seq_ > 0) {
-          ack_enc_gen = encoder_generation_;
-          ack_enc_seq = last_encoder_seq_;
+      const size_t lane_index = std::min(sub->lane, lanes_.size() - 1);
+      auto& lane = *lanes_[lane_index];
+      const uint64_t next_driver = driverIdLocked(lane_index, now_us);
+      lane_index_for_exit = lane_index;
+      if (next_driver != lane.driver_id) {
+        lane.driver_id = next_driver;
+        if (state_ == HubState::streaming && lane.last_sequence > 0) {
+          ack_enc_gen = lane.generation;
+          ack_enc_seq = lane.last_sequence;
         }
-        pushDriverFlowLocked(now_us, next_driver, flow_gen, window, bitrate, paused, admit_until, push_flow);
-      } else if (sub->id == active_driver_id_ && mapped > 0) {
-        ack_enc_gen = encoder_generation_;
+        pushDriverFlowLocked(lane_index, now_us, next_driver, flow_gen, window, bitrate, paused, admit_until, push_flow);
+      } else if (sub->id == lane.driver_id && mapped > 0) {
+        ack_enc_gen = lane.generation;
         ack_enc_seq = mapped;
-        if (sub->sinks.frame) pushDriverFlowLocked(now_us, active_driver_id_, flow_gen, window, bitrate, paused, admit_until, push_flow);
+        if (sub->sinks.frame) pushDriverFlowLocked(lane_index, now_us, lane.driver_id, flow_gen, window, bitrate, paused, admit_until, push_flow);
       }
     }
   }
+  auto& capture = *lanes_[lane_index_for_exit]->capture;
   if (ack_enc_gen && ack_enc_seq) {
-    capture_.acknowledge(ack_enc_gen, ack_enc_seq);
+    capture.acknowledge(ack_enc_gen, ack_enc_seq);
   }
   if (push_flow) {
-    capture_.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
+    capture.setFlowControl(flow_gen, window, bitrate, paused, admit_until);
   }
   return accepted;
 }
 
 void StreamHub::requestKeyframe() {
-  capture_.requestKeyframe();
+  for (auto& lane : lanes_) lane->capture->requestKeyframe();
 }
 
 bool StreamHub::popOutbound(const std::shared_ptr<Subscriber>& sub, std::optional<ViewerPacket>& packet,
@@ -609,7 +682,8 @@ bool StreamHub::markSent(const std::shared_ptr<Subscriber>& sub, uint32_t sequen
 }
 
 bool StreamHub::timedOut(const std::shared_ptr<Subscriber>& sub, uint64_t now_us) const {
-  if (!capture_.error().empty()) return true;
+  const auto& lane = lanes_[std::min(sub->lane, lanes_.size() - 1)];
+  if (!lane->capture->error().empty()) return true;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!sub) return true;
   if (sub->state == ViewerState::suspended) return sub->failed;
@@ -654,7 +728,11 @@ std::string StreamHub::primaryMetrics(uint64_t now_us) const {
   std::shared_ptr<Subscriber> driver;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t id = driverIdLocked(now_us);
+    size_t primary = 0;
+    for (size_t lane = 0; lane < lanes_.size(); ++lane) {
+      if (lanes_[lane]->generation) { primary = lane; break; }
+    }
+    const uint64_t id = driverIdLocked(primary, now_us);
     for (const auto& sub : subscribers_) {
       if (sub && sub->id == id) { driver = sub; break; }
     }
@@ -677,13 +755,25 @@ size_t StreamHub::subscriberCount() const {
   return subscribers_.size();
 }
 
-CaptureStats StreamHub::stats() const { return capture_.stats(); }
+CaptureStats StreamHub::stats() const {
+  for (const auto& lane : lanes_) {
+    if (lane->generation) return lane->capture->stats();
+  }
+  return lanes_.empty() ? CaptureStats{} : lanes_.front()->capture->stats();
+}
 
-std::pair<int, int> StreamHub::dimensions() const { return capture_.dimensions(); }
+std::pair<int, int> StreamHub::dimensions() const {
+  return lanes_.empty() ? std::pair<int, int>{0, 0} : lanes_.front()->capture->dimensions();
+}
 
-std::string StreamHub::error() const { return capture_.error(); }
+std::string StreamHub::error() const {
+  for (const auto& lane : lanes_) {
+    if (!lane->capture->error().empty()) return lane->capture->error();
+  }
+  return {};
+}
 
-std::string StreamHub::profileLevelId() const { return capture_.stats().profile_level_id; }
+std::string StreamHub::profileLevelId() const { return stats().profile_level_id; }
 
 void StreamHub::setAudioPolicy(AudioPolicy policy) {
   std::lock_guard<std::mutex> lock(mutex_);

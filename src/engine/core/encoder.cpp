@@ -49,6 +49,38 @@ const char* transferTierName(TransferTier tier) {
   return "unknown";
 }
 
+namespace {
+
+/** True when the buffer holds an AV1 OBU sequence header (obu_type 1) with a size field. */
+bool hasAv1SequenceHeader(const std::vector<uint8_t>& obus) {
+  for (size_t i = 0; i < obus.size(); ++i) {
+    const uint8_t header = obus[i];
+    if (header & 0x80) continue;
+    if (((header >> 3) & 0x0F) == 1 && (header & 0x04)) return true;
+  }
+  return false;
+}
+
+/** True when an access unit carries the keyframe structure the active codec requires. */
+bool completeKeyframe(const std::vector<uint8_t>& annex_b, bool keyframe, VideoCodec codec) {
+  if (!keyframe) return false;
+  if (codec == VideoCodec::hevc) {
+    return hasHevcNalUnit(annex_b, 32) && hasHevcNalUnit(annex_b, 33) && hasHevcNalUnit(annex_b, 34);
+  }
+  if (codec == VideoCodec::av1) {
+    // AV1 has no parameter-set NALs: a keyframe must carry an OBU sequence header instead.
+    return hasAv1SequenceHeader(annex_b);
+  }
+  return hasNalUnit(annex_b, 5) && hasNalUnit(annex_b, 7) && hasNalUnit(annex_b, 8);
+}
+
+
+VideoCodec activeCodec(const VideoEncoder* encoder) {
+  return encoder ? encoder->codec() : VideoCodec::h264;
+}
+
+}  // namespace
+
 bool hasNalUnit(const std::vector<uint8_t>& annex_b, uint8_t nal_type) {
   for (size_t i = 0; i + 3 < annex_b.size(); ++i) {
     if (annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 &&
@@ -57,6 +89,25 @@ bool hasNalUnit(const std::vector<uint8_t>& annex_b, uint8_t nal_type) {
     }
   }
   return false;
+}
+
+bool hasHevcNalUnit(const std::vector<uint8_t>& annex_b, uint8_t nal_type) {
+  for (size_t i = 0; i + 3 < annex_b.size(); ++i) {
+    if (annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 &&
+        ((annex_b[i + 3] >> 1) & 0x3F) == nal_type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* videoCodecName(VideoCodec codec) {
+  switch (codec) {
+    case VideoCodec::h264: return "h264";
+    case VideoCodec::hevc: return "hevc";
+    case VideoCodec::av1: return "av1";
+  }
+  return "unknown";
 }
 
 std::string extractProfileLevelId(const std::vector<uint8_t>& annex_b) {
@@ -73,7 +124,9 @@ std::string extractProfileLevelId(const std::vector<uint8_t>& annex_b) {
 
 std::unique_ptr<VideoEncoder> createHardwareEncoder(const EncoderConfig& config, EncoderReadyCallback on_ready, std::string& error) {
 #ifdef __APPLE__
-  if (config.preference == "auto" || config.preference == "videotoolbox" || config.preference == "h264_videotoolbox") {
+  if (config.codec != VideoCodec::av1 &&
+      (config.preference == "auto" || config.preference == "videotoolbox" ||
+       config.preference == "h264_videotoolbox" || config.preference == "hevc_videotoolbox")) {
     if (config.preference != "auto" || !hardwareEncoderCoolingDown("videotoolbox")) {
       std::string vt_error;
       if (auto vt = createVideoToolboxEncoder(config, on_ready, vt_error)) return vt;
@@ -105,8 +158,10 @@ std::unique_ptr<VideoEncoder> createHardwareEncoder(const EncoderConfig& config,
 EncoderController::EncoderController(EncoderFactories factories) : factories_(std::move(factories)) {
   if (!factories_.hardware) factories_.hardware = createHardwareEncoder;
   if (!factories_.software) {
-    factories_.software = [](const EncoderConfig& cfg, EncoderReadyCallback, std::string& err) {
-      return createX264Encoder(cfg, err);
+    factories_.software = [](const EncoderConfig& cfg, EncoderReadyCallback on_ready, std::string& err) {
+      // x264 is H.264-only; HEVC and AV1 lanes need the libav encoders that match their codec.
+      if (cfg.codec == VideoCodec::h264) return createX264Encoder(cfg, err);
+      return createLibavEncoder(cfg, std::move(on_ready), err);
     };
   }
 }
@@ -117,18 +172,37 @@ void EncoderController::clearCooldowns() {
 }
 
 bool EncoderController::probeEncoder(VideoEncoder& encoder, std::string& reason) {
+  // AV1 software encoders buffer several frames and are far too slow to probe at capture size, so the first
+  // forced IDR is validated at runtime instead; an encoder that never delivers one fails the lane there.
+  if (encoder.codec() == VideoCodec::av1) return true;
   EncodeRequest req;
   req.pts_us = 0;
   req.tag = 0;
   req.force_idr = true;
   req.bitrate_bps = config_.bitrate_bps;
-  std::string submit_error;
-  if (!encoder.submit(req, submit_error)) {
-    reason = submit_error.empty() ? "probe submit failed" : submit_error;
-    return false;
-  }
+  // Encoders with an internal pipeline delay (SVT-AV1) emit nothing until a few frames are in flight.
   std::vector<EncodeResult> results;
-  encoder.flush(results);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::string submit_error;
+    if (!encoder.submit(req, submit_error)) {
+      reason = submit_error.empty() ? "probe submit failed" : submit_error;
+      return false;
+    }
+    std::vector<EncodeResult> batch;
+    encoder.flush(batch);
+    for (auto& result : batch) {
+      if (result.status == EncodeStatus::encoded) results.push_back(std::move(result));
+    }
+    if (!results.empty()) break;
+  }
+  if (results.empty()) {
+    std::vector<EncodeResult> held;
+    if (encoder.drain(held)) {
+      for (auto& result : held) {
+        if (result.status == EncodeStatus::encoded) results.push_back(std::move(result));
+      }
+    }
+  }
   if (results.empty()) {
     reason = "probe returned no frame";
     return false;
@@ -138,11 +212,15 @@ bool EncoderController::probeEncoder(VideoEncoder& encoder, std::string& reason)
     reason = first.error.empty() ? "probe did not encode IDR" : first.error;
     return false;
   }
-  if (!first.keyframe || !hasNalUnit(first.annex_b, 5) || !hasNalUnit(first.annex_b, 7) || !hasNalUnit(first.annex_b, 8)) {
-    reason = "probe output omitted Annex B IDR/SPS/PPS";
+  const VideoCodec probe_codec = encoder.codec();
+  const bool structure_ok = completeKeyframe(first.annex_b, first.keyframe, probe_codec);
+  if (!structure_ok) {
+    reason = probe_codec == VideoCodec::hevc ? "probe output omitted Annex B IDR/VPS/SPS/PPS"
+           : probe_codec == VideoCodec::av1  ? "probe output omitted an AV1 keyframe with a sequence header"
+                                             : "probe output omitted Annex B IDR/SPS/PPS";
     return false;
   }
-  profile_level_id_ = extractProfileLevelId(first.annex_b);
+  profile_level_id_ = probe_codec == VideoCodec::h264 ? extractProfileLevelId(first.annex_b) : std::string();
   std::string reset_error;
   if (!encoder.reset(reset_error)) {
     reason = reset_error.empty() ? "probe reset failed" : reset_error;
@@ -152,7 +230,10 @@ bool EncoderController::probeEncoder(VideoEncoder& encoder, std::string& reason)
 }
 
 bool EncoderController::switchToSoftware(std::string& error) {
-  std::unique_ptr<VideoEncoder> sw = factories_.software(config_, on_ready_, error);
+  EncoderConfig sw_config = config_;
+  // The x264 preference names an H.264 encoder specifically; any other preference keeps the lane's codec.
+  if (sw_config.preference == "x264") sw_config.codec = VideoCodec::h264;
+  std::unique_ptr<VideoEncoder> sw = factories_.software(sw_config, on_ready_, error);
   if (!sw) {
     state_ = EncoderState::failed;
     encoder_.reset();
@@ -209,7 +290,7 @@ void EncoderController::open(const EncoderConfig& config, EncoderReadyCallback o
 
   std::string sw_error;
   if (!switchToSoftware(sw_error)) {
-    throw std::runtime_error(sw_error.empty() ? "opening software x264 encoder failed" : sw_error);
+    throw std::runtime_error(sw_error.empty() ? "opening the software encoder failed" : sw_error);
   }
 }
 
@@ -277,11 +358,10 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
   switch (state_) {
     case EncoderState::hardware_active: {
       if (result.status == EncodeStatus::encoded) {
-        if (forced_idr && (!result.keyframe || !hasNalUnit(result.annex_b, 5) ||
-                           !hasNalUnit(result.annex_b, 7) || !hasNalUnit(result.annex_b, 8))) {
-          return handleHardwareFailure("hardware encoder omitted IDR/SPS/PPS");
+        if (forced_idr && !completeKeyframe(result.annex_b, result.keyframe, activeCodec(encoder_.get()))) {
+          return handleHardwareFailure("hardware encoder omitted required parameter sets");
         }
-        if (result.keyframe) {
+        if (result.keyframe && activeCodec(encoder_.get()) == VideoCodec::h264) {
           const auto plid = extractProfileLevelId(result.annex_b);
           if (!plid.empty()) profile_level_id_ = plid;
         }
@@ -304,8 +384,7 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
     }
     case EncoderState::software_active: {
       if (result.status == EncodeStatus::encoded) {
-        if (forced_idr && (!result.keyframe || !hasNalUnit(result.annex_b, 5) ||
-                           !hasNalUnit(result.annex_b, 7) || !hasNalUnit(result.annex_b, 8))) {
+        if (forced_idr && !completeKeyframe(result.annex_b, result.keyframe, activeCodec(encoder_.get()))) {
           ++consecutive_sw_failures_;
           if (consecutive_sw_failures_ >= max_software_failures) {
             state_ = EncoderState::failed;
@@ -318,7 +397,7 @@ EncoderDecision EncoderController::evaluate(const EncodeResult& result, bool for
           }
           return {EncoderAction::recover_idr, false, "software encoder omitted IDR/SPS/PPS"};
         }
-        if (result.keyframe) {
+        if (result.keyframe && activeCodec(encoder_.get()) == VideoCodec::h264) {
           const auto plid = extractProfileLevelId(result.annex_b);
           if (!plid.empty()) profile_level_id_ = plid;
         }

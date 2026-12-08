@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { encodeInputRecord, encodeAck, encodeInput, encodeInputBatch, comboEvents, textEvents, batches, baseUrl, parseHeader, parseMessage, header, RelayError,
-  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
+  encodeAudioMic, encodeTrackMask, parseSocketTarget, streamPath, socketTarget, h264Codec, videoCodecString, MAX_MIC_BYTES } from '../../dist/protocol/index.js';
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const fromHex = text => new Uint8Array(text.match(/../g).map(byte => parseInt(byte, 16)));
 
@@ -214,6 +214,21 @@ test('stream paths are canonical and round-trip through the parser', () => {
   for (const options of [null, 'stream', { view: true, take: true }, { view: true, clipboard: true }, { video: false },
     { audio: 'x' }, { view: '1' }, { take: 1 }, { clipboard: 'yes' }, { video: 'no' }]) {
     assert.throws(() => streamPath(options), { reason: 'invalid_input' });
+  }
+});
+
+test('codec strings are detected from the first Annex B parameter set', () => {
+  const avc = fromHex('000000016764001facd9405005bb01100000030010000003030320f183240000000168ebecb22c00000001658884b2');
+  assert.equal(h264Codec(avc), 'avc1.64001f');
+  assert.equal(videoCodecString(avc), 'avc1.64001f');
+  const hevc = fromHex('0000000140010c01ffff01600000030090000003000003005d' +
+    '00000001420101016000000300b0000003000003005d' +
+    '000000014401c1' +
+    '000000012601af');
+  assert.equal(videoCodecString(hevc), 'hvc1.1.6.L93.B0');
+  assert.equal(videoCodecString(fromHex('0000000140010c010000000142010101')), 'hvc1.1.6.L93.B0');
+  for (const bytes of [fromHex('000000010910203040'), fromHex('0000000101000000'), new Uint8Array()]) {
+    assert.throws(() => videoCodecString(bytes), { reason: 'protocol_error' });
   }
 });
 

@@ -1,6 +1,6 @@
 import {
   CLOSE_BUSY, CLOSE_TAKEN, HEADER_SIZE, HID_KEYS, MAGIC, MAX_BYTES_IN_FLIGHT, MESSAGE_TYPES, VERSION, encodeAck, encodeAudioMic, encodeInput, encodeInputRecord,
-  encodeTrackMask, h264Codec, isLoopback, parseMessage, socketTarget, streamPath, validToken, type InputEvent, type Message,
+  encodeTrackMask, isLoopback, parseMessage, socketTarget, streamPath, validToken, videoCodecString, type InputEvent, type Message,
 } from '../src/protocol/index.js';
 import {
   audible, audioView, effectiveSettings, initialAudio, micOpen, micSending, reduceAudio,
@@ -79,7 +79,7 @@ const stats = ((window as any).nativeStats = {
   received: 0, drawn: 0, superseded: 0, holdMs: 0, bytes: 0, decodeerrors: 0, outstanding: 0, pendingBytes: 0, pendingHighWater: 0,
 });
 let reconnectMode: 'automatic' | 'grant-ended' = 'automatic';
-let socket: WebSocket, decoder: VideoDecoder, retryTimer: any, deadline: any, frameHandle = 0, drawnThisFrame = false, transportBroken = false;
+let socket: WebSocket, decoder: VideoDecoder, decoderReady: Promise<void> | undefined, retryTimer: any, deadline: any, frameHandle = 0, drawnThisFrame = false, transportBroken = false;
 let generation = 0, sequence = 0, lastTimestamp = -1, ready = false, retry = 0, epoch = 0, takeRequested = false;
 let backlogSince: number | null = null, lastCatchUp = -Infinity;
 /** How far back the smallest arrival-minus-capture offset is searched, in ms. */
@@ -450,6 +450,7 @@ function reset() {
   lastTimestamp = -1;
   if (decoder && decoder.state !== 'closed') decoder.close();
   decoder = undefined as any;
+  decoderReady = undefined;
 }
 function fail(message: string) {
   stats.decodeerrors++;
@@ -1709,7 +1710,7 @@ function openWs(current: number) {
       if (current === epoch) fail('First frame timed out; reconnecting');
     }, 5000);
   };
-  ws.onmessage = (e: MessageEvent) => {
+  ws.onmessage = async (e: MessageEvent) => {
     if (current !== epoch || ws.readyState !== WebSocket.OPEN) return;
     try {
       if (!(e.data instanceof ArrayBuffer)) throw new Error('Invalid frame length');
@@ -1748,7 +1749,7 @@ function openWs(current: number) {
           canvas.style.setProperty('--w', String(width)); canvas.style.setProperty('--h', String(height));
           syncSize();
         }
-        const config = { codec: h264Codec(data), codedWidth: width, codedHeight: height, optimizeForLatency: true };
+        const config = { codec: videoCodecString(data), codedWidth: width, codedHeight: height, optimizeForLatency: true };
         const instance = new VideoDecoder({
           output(frame: VideoFrame) {
             let retained = false;
@@ -1776,8 +1777,22 @@ function openWs(current: number) {
           },
         } as any);
         decoder = instance;
-        decoder.configure(config);
+        if (typeof VideoDecoder.isConfigSupported !== 'function') {
+          // Older WebCodecs builds have no static probe; the decoder's error callback reports unsupported codecs instead.
+          instance.configure(config);
+        } else {
+          // Probe before configure; later frames await the same check, so decoding keeps message order.
+          decoderReady = VideoDecoder.isConfigSupported(config).then((support) => {
+            if (!support.supported) throw new Error(`Codec ${config.codec} is not supported by this browser`);
+            if (decoder === instance) instance.configure(config);
+          }).catch((error: any) => {
+            if (decoder === instance) fail(error.message);
+          });
+        }
       }
+      const ready = decoderReady;
+      if (ready) await ready;
+      if (current !== epoch || !decoder) return;
       decoder.decode(
         new EncodedVideoChunk({ type: keyframe ? 'key' : 'delta', timestamp, data }),
       );
