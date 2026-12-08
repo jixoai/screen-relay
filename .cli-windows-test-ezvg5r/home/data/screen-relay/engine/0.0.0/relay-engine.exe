@@ -1,0 +1,4 @@
+#!/bin/sh
+if [ "$1" = --help ]; then echo 'Compiled backends: windows'; exit 0; fi
+echo 'No display is attached to this session; start relay in the signed-in desktop session' >&2
+exit 1

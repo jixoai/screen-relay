@@ -51,7 +51,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 #hud .row.warn .v{color:#f0b429}
 #connection-panel{display:grid;grid-template-columns:1fr auto;align-items:start;gap:10px 14px;padding:10px 12px}
 #connection-panel #node-status{grid-column:1/-1}
-#connection-panel #reconnect{grid-column:2;align-self:end}
+#connection-panel .panel-actions{grid-column:2;align-self:end;display:flex;gap:8px}
+#connection-panel #diag-text{grid-column:1/-1;width:100%;min-height:96px;resize:vertical;box-sizing:border-box;
+  border:1px solid #30363d;border-radius:8px;background:#0d1117;color:#c9d1d9;padding:8px 10px;
+  font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre;overflow:auto}
 #node-status{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 /* A stale picture must never look actionable: gray it out and say why. */
 #stage.stale #screen,#stage.stale #video{filter:grayscale(1) brightness(.45) contrast(.9)}
@@ -186,7 +189,11 @@ input[type=checkbox]{accent-color:#3b82f6}
     <div id="node-status" role="group" aria-label="Session status"></div>
     <label id="token-label" for="access-token" hidden>Access token</label>
     <input id="access-token" type="password" autocomplete="off" spellcheck="false" hidden>
-    <button id="reconnect" type="submit">Reconnect</button>
+    <div class="panel-actions">
+      <button type="button" id="copy-diag">Copy diagnostics</button>
+      <button id="reconnect" type="submit">Reconnect</button>
+    </div>
+    <textarea id="diag-text" readonly rows="1" spellcheck="false" aria-label="Diagnostics report" hidden></textarea>
   </form>
 </nav>
 <div class="pills">

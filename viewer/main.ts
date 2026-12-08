@@ -2213,6 +2213,62 @@ function nodeStatusRows(): Array<{ label: string; value: string; warn?: boolean 
   if (note) rows.push({ label: 'Why', value: note, warn: true });
   return rows;
 }
+/**
+ * Collects one plain-text report of everything the page knows about the link.
+ *
+ * It exists so a person can hand over a real diagnosis without opening developer tools:
+ * "timed out" on its own never says which half of the handshake stalled.
+ */
+function diagnosticsText(): string {
+  const lines: string[] = [];
+  const add = (label: string, value: unknown) => lines.push(`${label}: ${value ?? '—'}`);
+  add('Time', new Date().toISOString());
+  add('Page', location.href.replace(/([?&]key=)[^&]*/, '$1<redacted>'));
+  add('Managed by desk', deskManaged);
+  add('Transport mode', transportMode);
+  add('Transport state', transport.state);
+  add('RTC probe note', probeNote || '(none)');
+  add('RTC probe attempts', `${probeAttempts}/${RTC_PROBE_ATTEMPTS}`);
+  add('RTC offered by host', rtcOffered);
+  add('Fell back to WebSocket', fellBackToWs);
+  add('View only', viewOnly);
+  add('Access role', access);
+  add('Stale (picture not current)', stale);
+  add('Input open', inputOpen());
+  add('Host codec', hostCodec);
+  add('Host backend', hostBackend || '(unknown)');
+  add('Encoder', activeEncoder || '(unknown)');
+  add('Configured fps', configuredFps || '(unknown)');
+  add('Bridge', rtcBridge ? `${rtcBridge.base} codec=${rtcBridge.codec}` : '(none)');
+  add('PeerConnection', pc ? `${pc.connectionState}/${pc.iceConnectionState}` : '(none)');
+  add('ICE servers', JSON.stringify(rtcConfig?.iceServers ?? []));
+  const videoSize = video.videoWidth && video.videoHeight ? `${video.videoWidth}×${video.videoHeight}` : '(no video)';
+  add('Video element', `${videoSize} hidden=${video.hidden} readyState=${video.readyState}`);
+  add('Canvas', `${canvas.width}×${canvas.height}`);
+  add('Stats', JSON.stringify(stats));
+  if (lastProbe) lines.push(`Last probe: ${JSON.stringify(lastProbe)}`);
+  add('User agent', navigator.userAgent);
+  return lines.join('\n');
+}
+/** Copies the report, and shows it selectable when the clipboard is unavailable. */
+async function copyDiagnostics() {
+  const text = diagnosticsText();
+  const box = document.querySelector('#diag-text') as HTMLTextAreaElement | null;
+  let copied = false;
+  try {
+    await navigator.clipboard?.writeText(text);
+    copied = !!navigator.clipboard;
+  } catch {
+    copied = false;
+  }
+  if (box) {
+    box.value = copied ? `${text}\n\n(copied to the clipboard)` : text;
+    box.hidden = false;
+    box.focus();
+    box.select();
+  }
+  setStatus(copied ? 'Diagnostics copied' : 'Diagnostics shown · select and copy');
+}
 /** Paints the node status block inside the connection panel. */
 function renderNodeStatus(extra?: { label: string; value: string; warn?: boolean }) {
   const host = document.querySelector('#node-status');
@@ -2673,6 +2729,7 @@ function replaceAccess(value: string, next: Access) {
   applyControl();
   connect();
 }
+(document.querySelector('#copy-diag') as HTMLElement | null)?.addEventListener('click', () => { void copyDiagnostics(); });
 panels.connection.addEventListener('submit', (e) => {
   e.preventDefault();
   const value = (document.querySelector('#access-token') as HTMLInputElement).value.trim();

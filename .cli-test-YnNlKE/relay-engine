@@ -1,0 +1,14 @@
+#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--help')) {
+  console.log('Compiled backends: ' + process.env.SCREEN_RELAY_TEST_BACKENDS);
+} else if (process.argv.includes('invalid-output')) {
+  console.error('Display invalid-output not found; active displays: 77 (1x1 points)');
+  process.exitCode = 1;
+} else {
+  writeFileSync(process.env.SCREEN_RELAY_SESSION + '/engine-invocation.json', JSON.stringify({ args: process.argv.slice(2), env: process.env }));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+  createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(image); }).listen(port, '127.0.0.1', () => console.log(JSON.stringify({ ready: true, pid: process.pid })));
+}
