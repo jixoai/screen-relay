@@ -948,6 +948,13 @@ function opusOffer(sdp: string): string {
     return rtpmap && !tuned.has(rtpmap[1]) ? [line, `a=fmtp:${rtpmap[1]} stereo=1`] : [line];
   }).join('\r\n');
 }
+/** base64url without padding, for carrying an SDP in a query string. */
+function base64Url(text: string): string {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 /** Exchanges one non-trickle offer for the engine's answer and returns the URL of the session it created. */
 async function negotiate(peer: RTCPeerConnection): Promise<string> {
   const offer = await peer.createOffer();
@@ -962,10 +969,15 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
     });
   });
   // The desk bridge answers /offer and packetizes the engine's lane codec; the engine answers /rtc.
-  const endpoint = rtcBridge ? `${rtcBridge.base}/offer?codec=${rtcBridge.codec}` : viewOnly ? '/rtc?view=1' : '/rtc';
+  const base = rtcBridge ? `${rtcBridge.base}/offer?codec=${rtcBridge.codec}` : viewOnly ? '/rtc?view=1' : '/rtc';
+  // A remote viewer reaches the desk bridge through the relay's HTTP tunnel, which drops
+  // request bodies, so the offer rides in the query string there and as a body otherwise.
+  const endpoint = rtcBridge ? `${base}&sdp=${base64Url(peer.localDescription!.sdp)}` : base;
   const answer = await fetch(endpoint, {
-    method: 'POST', cache: 'no-store', redirect: 'error', body: peer.localDescription!.sdp,
-    headers: { 'content-type': 'application/sdp', ...authHeaders() }, signal: AbortSignal.timeout(10000),
+    method: rtcBridge ? 'GET' : 'POST', cache: 'no-store', redirect: 'error',
+    body: rtcBridge ? undefined : peer.localDescription!.sdp,
+    headers: rtcBridge ? authHeaders() : { 'content-type': 'application/sdp', ...authHeaders() },
+    signal: AbortSignal.timeout(10000),
   });
   if (!answer.ok) {
     // The bridge explains itself in the body (http.Error writes plain text, the engine may
