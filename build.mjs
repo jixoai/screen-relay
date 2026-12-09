@@ -15,6 +15,9 @@ const entries = [
   { entry: 'src/cli/main.ts', outfile: 'dist/cli/relay.mjs' },
   { entry: 'src/sdk/index.ts', outfile: 'dist/sdk/index.js' },
   { entry: 'src/protocol/index.ts', outfile: 'dist/protocol/index.js', neutral: true },
+  // The viewer bundles to an IIFE, so its pure state machine is also emitted as ESM for tests.
+  { entry: 'viewer/links.ts', outfile: 'dist/viewer/links.mjs', neutral: true },
+  { entry: 'viewer/status.ts', outfile: 'dist/viewer/status.mjs', neutral: true },
 ];
 
 await Promise.all(entries.map(async ({ entry, outfile, neutral }) => {

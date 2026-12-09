@@ -16,6 +16,8 @@ import {
   type HostPipeline,
   type LatencyReport,
 } from './latency.js';
+import { viewLinks, type LinkPhase } from './links.js';
+import { renderLinks } from './status.js';
 import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
   type TargetOS,
@@ -111,6 +113,63 @@ let hostPipeline: HostPipeline = { captureMs: 0, encodeMs: 0 };
  * decode time per decoded frame.
  */
 let rtcLatency: LatencyReport | null = null;
+/**
+ * 两条链路各自的阶段。界面与遮罩都由它们派生：一条在跑就不算断线，只有两条都不出图
+ * 才提示，且“重连中”与“已断开”是两种不同的事实。
+ */
+const links = {
+  ws: { phase: 'connecting' as LinkPhase, latencyMs: null as number | null },
+  rtc: { phase: 'off' as LinkPhase, latencyMs: null as number | null },
+};
+/** 画面停滞看门狗单独记账，避免与链路状态互相覆盖。 */
+let framesStale = false;
+/** 当前承载链路的起始时间；切流瞬间还没有帧，看门狗需要跳过这段空窗。 */
+let activeSince = 0;
+let lastActive: 'ws' | 'rtc' | null = null;
+const linksHost = document.querySelector('#links') as HTMLElement | null;
+/**
+ * Some failures are terminal for this page: the browser cannot decode the host codec over
+ * WebRTC, so retrying only burns attempts and muddies the status. Those mark the link
+ * unavailable instead of failed.
+ */
+function rtcUnavailableReason(reason: string): boolean {
+  return /codec is not supported|codec_unsupported|does not offer WebRTC/i.test(reason);
+}
+/** 换一条链路的阶段并立即反映到界面。 */
+function setLinkPhase(kind: 'ws' | 'rtc', phase: LinkPhase): void {
+  if (links[kind].phase === phase) return;
+  links[kind].phase = phase;
+  syncLinks();
+}
+/**
+ * 采样链路延迟。信号格要回答的是“这条连接好不好”，所以取网络段而不是端到端合计：
+ * 端到端含主机采集与编码（4K 硬件编码本身就是上百毫秒），把它算进信号格会让一条
+ * 很好的链路显示成弱网。
+ */
+function syncLatency(): void {
+  const ws = latency.report();
+  links.ws.latencyMs = ws && ws.frames > 0 ? ws.median.networkMs : null;
+  links.rtc.latencyMs = rtcLatency ? rtcLatency.median.networkMs : null;
+}
+/** 重算并渲染状态灯与遮罩；任何链路/延迟变化后调用。 */
+function syncLinks(): void {
+  syncLatency();
+  const view = viewLinks({ ws: { ...links.ws }, rtc: { ...links.rtc } });
+  if (linksHost) renderLinks(linksHost, view);
+  if (view.active !== lastActive) {
+    lastActive = view.active;
+    activeSince = performance.now();
+  }
+  // 只有两条链路都不出图才算画面陈旧；重连态与断开态的文案不同。
+  if (view.stale) {
+    if (view.badge === 'reconnecting') setStale(true, 'Reconnecting…', 'Input is paused');
+    else setStale(true, 'Disconnected', 'Auto-reconnect stopped');
+  } else if (framesStale) {
+    setStale(true, 'Stream stopped', 'Input is paused');
+  } else {
+    setStale(false);
+  }
+}
 const rtcLatencyTotals: number[] = [];
 let rtcPreviousCounters: { jitterDelay: number; jitterCount: number; decodeTime: number; decoded: number } | null = null;
 /** Viewer clock mapped onto the host clock, refreshed with each /capabilities read. */
@@ -454,11 +513,13 @@ function inputOpen(): boolean {
  * Entering stale releases every key first: a modifier held at the moment the link drops
  * would otherwise stay latched on the host with no way to send the matching key-up.
  */
-function setStale(next: boolean, reason?: string) {
+function setStale(next: boolean, reason?: string, hint?: string) {
   if (stale === next) {
     if (next && reason) {
       const text = document.querySelector('#stale-text');
       if (text) text.textContent = reason;
+      const detail = document.querySelector('#stale-hint');
+      if (detail && hint) detail.textContent = hint;
     }
     return;
   }
@@ -468,13 +529,20 @@ function setStale(next: boolean, reason?: string) {
   const overlay = document.querySelector('#stale-overlay') as HTMLElement | null;
   if (overlay) overlay.hidden = !next;
   const text = document.querySelector('#stale-text');
-  if (text) text.textContent = reason ?? 'Disconnected · reconnecting';
+  if (text) text.textContent = reason ?? 'Disconnected';
+  const detail = document.querySelector('#stale-hint');
+  if (detail) detail.textContent = hint ?? 'Input is paused';
   document.querySelector('#stage')?.setAttribute('aria-busy', String(next));
 }
 /** Marks the picture current and un-gray it; called from the actual paint path only. */
 function markFrameCurrent() {
   lastFrameAt = performance.now();
-  if (stale) setStale(false);
+  if (framesStale) {
+    framesStale = false;
+    syncLinks();
+  } else if (stale) {
+    setStale(false);
+  }
 }
 /** Syncs the overlay with the current state once at boot; the markup ships it hidden. */
 function initStaleUi() {
@@ -486,8 +554,9 @@ function initStaleUi() {
 const STALE_AFTER_MS = 2000;
 function watchStaleness() {
   const now = performance.now();
-  if (!stale && ready && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS) {
-    setStale(true, 'Stream stopped · reconnecting');
+  if (!framesStale && ready && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS && now - activeSince > STALE_AFTER_MS) {
+    framesStale = true;
+    syncLinks();
   }
 }
 /** Sends one input record, with its button and modifier masks set, on the transport carrying the stream. */
@@ -1049,6 +1118,7 @@ function bindRtcSession(peer: RTCPeerConnection, fallback: boolean, owner: numbe
     if (state === 'connected') {
       clearTimeout(rtcGraceTimer);
       transport = { state: 'rtc-live', fallback };
+      setLinkPhase('rtc', 'live');
       return;
     }
     if (state === 'failed') { failRtc(`connection ${state}`, fallback); return; }
@@ -1208,7 +1278,9 @@ function fallbackToWs(reason: string) {
 }
 /** Reports a WebRTC failure: hands over to WebSocket when the session allows it, otherwise shows the reason. */
 function failRtc(reason: string, fallback = rtcFallback) {
-  setStale(true, `WebRTC lost · ${reason}`);
+  // A failed peer connection says nothing about the WebSocket line: mark the link and let
+  // the derived state decide whether the picture is actually stale.
+  setLinkPhase('rtc', rtcUnavailableReason(reason) ? 'unavailable' : 'stopped');
   if (fallback) {
     fallbackToWs(reason);
     return;
@@ -1233,6 +1305,7 @@ function connectRtc() {
   canvas.hidden = true;
   video.hidden = false;
   transport = { state: 'rtc-connecting', fallback: rtcFallback };
+  setLinkPhase('rtc', 'connecting');
   dispatchAudio({ type: 'link', link: 'closed' });
   setStatus('Connecting… · WebRTC');
   loadCapabilities();
@@ -1288,6 +1361,8 @@ function abandonProbe(reason: string) {
   probe = undefined;
   attempt.done = true;
   probeNote = reason;
+  // Stop retrying when the reason cannot change: a codec mismatch or a host without WebRTC.
+  if (rtcUnavailableReason(reason)) setLinkPhase('rtc', 'unavailable');
   // Kept for diagnosis: "timed out" alone cannot say which half of the handshake stalled.
   lastProbe = {
     reason,
@@ -1324,6 +1399,8 @@ function abandonProbe(reason: string) {
   if (attempt.attached && !pc) video.srcObject = null;
   if (attempt.pc) detachRtcAudio(attempt.pc);
   if (transport.state === 'ws-live') transport = { state: 'ws-live', rtcProbe: 'unavailable' };
+  // A failed probe is not a failed link: the WebSocket is still carrying the picture.
+  if (links.rtc.phase === 'connecting') setLinkPhase('rtc', 'off');
   if (probeAttempts < RTC_PROBE_ATTEMPTS) {
     clearTimeout(retryProbeTimer);
     retryProbeTimer = setTimeout(() => { if (!fellBackToWs) void probeRtcUpgrade(); }, 2500);
@@ -1343,6 +1420,9 @@ function tryCutOver(attempt: RtcProbeSession) {
   clearTimeout(retryTimer);
   const ws = socket;
   socket = undefined as any;
+  // The WebSocket is closed on purpose here: it is handed over, not broken.
+  setLinkPhase('ws', 'off');
+  setLinkPhase('rtc', 'live');
   if (ws && ws.readyState < WebSocket.CLOSING) ws.close();
   pc = attempt.pc;
   channel = attempt.input;
@@ -1385,6 +1465,7 @@ async function probeRtcUpgrade() {
     // Say why instead of leaving a mystery timeout in the panel.
     probeNote = 'WebRTC needs a TURN relay for remote access; the relayed stream is in use';
     transport = { state: 'ws-live', rtcProbe: 'unavailable' };
+    setLinkPhase('rtc', 'unavailable');
     return;
   }
   probeAttempted = true;
@@ -2050,6 +2131,7 @@ function connectWs(path?: string) {
   resetAudioStream();
   dispatchAudio({ type: 'link', link: 'closed' });
   transport = fellBackToWs ? { state: 'rtc-fallback-ws', reason: fellBackToReason } : { state: 'ws-connecting' };
+  setLinkPhase('ws', 'connecting');
   setStatus('Connecting…');
   connectWhenAudioReady(current, () => openWs(current, path));
 }
@@ -2090,6 +2172,7 @@ function openWs(current: number, requestedPath?: string) {
     if (current !== epoch) return;
     if (!fellBackToWs) {
       transport = { state: 'ws-live', rtcProbe: canProbeRtc() ? 'idle' : 'unavailable' };
+      setLinkPhase('ws', 'live');
       maybeProbeRtc();
     }
     if (audio.video.state !== 'active') {
@@ -2223,6 +2306,7 @@ function openWs(current: number, requestedPath?: string) {
     setStale(true, e.code === CLOSE_TAKEN || e.code === CLOSE_BUSY ? 'Control moved · reconnecting' : 'Disconnected · reconnecting');
     if (access !== 'owner' && e.code === 1008 && e.reason === 'grant ended') {
       reconnectMode = 'grant-ended';
+      setLinkPhase('ws', 'stopped');
       setStatus('Viewer link expired or was revoked');
       return;
     }
@@ -2241,9 +2325,11 @@ function openWs(current: number, requestedPath?: string) {
       return;
     }
     if (retry >= 5) {
+      setLinkPhase('ws', 'stopped');
       setStatus(status.textContent + ' · reconnect manually');
       return;
     }
+    setLinkPhase('ws', 'retrying');
     const delay = Math.min(1000 * 2 ** retry++, 8000);
     if (e.code === CLOSE_TAKEN) setStatus('Control changed · reconnecting view-only');
     setStatus(status.textContent + ` · retrying in ${delay / 1000}s`);
@@ -2571,6 +2657,7 @@ function startHud() {
       await sampleRtc();
       if (gen !== hudGeneration || document.hidden) return;
     }
+    syncLinks();
     const now = performance.now(), seconds = Math.max((now - previousTime) / 1000, 0.001);
     const fps = (stats.drawn - previousDrawn) / seconds;
     const mbps = (stats.bytes - previousBytes) * 8 / seconds / 1_000_000;
@@ -2726,7 +2813,7 @@ function toggleMeta() {
 const toolbar = document.querySelector('#toolbar')!,
   toggle = document.querySelector('#toolbar-toggle')!,
   actions = document.querySelector('#toolbar-actions')!,
-  dot = document.querySelector('#dot')!,
+
   panels: Record<string, HTMLElement> = { keys: document.querySelector('#keys-panel')!, connection: document.querySelector('#connection-panel') as HTMLElement };
 panels.scale = document.querySelector('#scale-panel') as HTMLElement;
 panels.clipboard = document.querySelector('#clipboard-panel') as HTMLElement;
@@ -2819,7 +2906,7 @@ function setViewOnly(next: boolean) {
 }
 function syncStatus() {
   const text = status.textContent ?? '';
-  dot.className = 'dot' + (text.startsWith('Live') ? ' live' : /^(Connecting|Waiting|Paused)/.test(text) ? '' : ' error');
+  // The link lights carry the状态；the text only labels the toolbar toggle.
   toggle.setAttribute('title', text);
   toggle.setAttribute('aria-label', `Viewer controls: ${text}`);
 }
