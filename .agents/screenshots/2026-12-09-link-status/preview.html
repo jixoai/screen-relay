@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双链路状态灯 · 状态矩阵</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;padding:28px 32px;background:#0d1117;color:#e6edf3;
+    font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+  h1{font-size:16px;margin:0 0 4px}
+  p.lede{margin:0 0 22px;color:#8b949e;font-size:12px;max-width:820px}
+  table{border-collapse:collapse;width:100%;max-width:980px}
+  th,td{text-align:left;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.07);vertical-align:middle}
+  th{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8b949e;font-weight:600}
+  td.desc{color:#c9d1d9;font-size:12px;max-width:330px}
+  td.desc b{color:#e6edf3;font-weight:600}
+  td.desc span{display:block;color:#8b949e;margin-top:2px}
+  code{font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#8b949e}
+  .overlay{margin-top:26px;padding-top:18px;border-top:1px solid rgba(255,255,255,.07)}
+  .overlay h2{font-size:13px;margin:0 0 12px;color:#8b949e;font-weight:600}
+  .frames{display:flex;gap:22px;flex-wrap:wrap}
+  .frame{width:300px;height:112px;border-radius:10px;background:linear-gradient(140deg,#1b2230,#12161d);
+    border:1px solid rgba(255,255,255,.07);display:flex;align-items:center;justify-content:center;position:relative}
+  .frame .overlay-chip{display:flex;align-items:center;gap:10px;padding:12px 18px;border-radius:12px;
+    background:rgba(16,16,16,.86);border:1px solid rgba(255,255,255,.1);color:#e6edf3;
+    font:500 13px/1.2 system-ui,sans-serif;backdrop-filter:contrast(.6) blur(6px)}
+  .frame .stale-dot{width:9px;height:9px;border-radius:50%;background:#f85149;box-shadow:0 0 0 3px rgba(248,81,73,.18)}
+  .frame .stale-dot.warn{background:#f0b429;box-shadow:0 0 0 3px rgba(240,180,41,.18)}
+  .frame .stale-hint{color:#8b949e;font-weight:400;white-space:nowrap}
+  .frame figcaption{position:absolute;top:-9px;left:14px;padding:0 6px;background:#0d1117;color:#6e7681;
+    font:600 10px/1.6 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase}
+
+  /* 与 viewer/index.html 中一致的组件样式 */
+  .links{display:inline-flex;align-items:stretch;gap:2px;padding:2px;border-radius:8px;
+    background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);flex:none}
+  .links[data-badge=reconnecting]{border-color:rgba(240,180,41,.45)}
+  .links[data-badge=disconnected]{border-color:rgba(248,81,73,.5)}
+  .link-slot{display:flex;align-items:center;gap:6px;padding:2px 7px;border-radius:6px;color:#8b949e;
+    transition:background .18s,color .18s}
+  .link-slot[data-active=true]{background:rgba(255,255,255,.10);color:#e6edf3}
+  .link-signal{display:inline-flex;align-items:flex-end;gap:2px;height:12px}
+  .link-signal .bar{width:3px;border-radius:1px;background:rgba(255,255,255,.18)}
+  .link-signal .bar:nth-child(1){height:4px}
+  .link-signal .bar:nth-child(2){height:6px}
+  .link-signal .bar:nth-child(3){height:9px}
+  .link-signal .bar:nth-child(4){height:12px}
+  .link-slot .bar.on{background:currentColor}
+  .link-slot[data-tone=ok]{color:#3fb950}
+  .link-slot[data-tone=warn]{color:#f0b429}
+  .link-slot[data-tone=bad]{color:#f85149}
+  .link-slot[data-tone=idle]{color:#6e7681}
+  .link-slot[data-phase=off] .link-signal,.link-slot[data-phase=unavailable] .link-signal{opacity:.45}
+  .link-text{display:inline-flex;align-items:baseline;gap:4px;font:600 10px/1 system-ui,sans-serif;
+    letter-spacing:.04em;white-space:nowrap}
+  .link-text em{font:500 10px/1 system-ui,sans-serif;font-style:normal;color:#8b949e}
+  .link-slot[data-active=true] .link-text em{color:#c9d1d9}
+</style>
+</head>
+<body>
+<h1>双链路状态灯 · 状态矩阵</h1>
+<p class="lede">两条链路各自一格：信号格数量＝该链路延迟档位（≤40ms 四格、≤80ms 三格、≤160ms 两格、更高一格），
+颜色＝相位（绿=已连接，黄=连接中/重连中，红=已断开，灰=未启用/不可用）。承载画面的那格高亮；只有两格都不出图时才出现遮罩。</p>
+<table id="matrix"><thead><tr><th>场景</th><th>状态灯</th><th>说明</th></tr></thead><tbody></tbody></table>
+
+<section class="overlay">
+  <h2>遮罩（仅当两条链路都不出图）</h2>
+  <div class="frames">
+    <figure class="frame"><figcaption>Reconnecting</figcaption>
+      <div class="overlay-chip"><span class="stale-dot warn"></span><span>Reconnecting…</span><span class="stale-hint">Input is paused</span></div>
+    </figure>
+    <figure class="frame"><figcaption>Disconnected</figcaption>
+      <div class="overlay-chip"><span class="stale-dot"></span><span>Disconnected</span><span class="stale-hint">Auto-reconnect stopped</span></div>
+    </figure>
+  </div>
+</section>
+
+<script type="module">
+import { viewLinks } from './links.mjs';
+import { renderLinks, describeLinks } from './status.mjs';
+
+const cases = [
+  { name: 'WS 正常，WebRTC 在重连', ws: ['live', 34], rtc: ['retrying', null],
+    note: '用户报的场景', detail: '画面由 WS 承载，不应灰屏、不应出遮罩' },
+  { name: 'WS 正常，WebRTC 不可用', ws: ['live', 62], rtc: ['unavailable', null],
+    note: 'Windows/Edge 无 H.265', detail: 'WebRTC 标灰不再重试，WS 照常' },
+  { name: 'WebRTC 已接管', ws: ['off', null], rtc: ['live', 28],
+    note: '切流成功', detail: 'WS 主动让位，高亮转到 RTC' },
+  { name: '两条都在跑', ws: ['live', 120], rtc: ['live', 25],
+    note: '探测期间', detail: 'RTC 优先高亮，WS 仍显示自己的质量' },
+  { name: '两条都断，仍在自动重连', ws: ['retrying', null], rtc: ['retrying', null],
+    note: '', detail: '遮罩显示 Reconnecting…（不写 disconnected）' },
+  { name: '两条都断，已停止重连', ws: ['stopped', null], rtc: ['off', null],
+    note: '重试耗尽/被管理端暂停', detail: '遮罩显示 Disconnected · Auto-reconnect stopped' },
+  { name: '首次连接中', ws: ['connecting', null], rtc: ['off', null],
+    note: '', detail: '还没有过画面，按重连中处理' },
+  { name: '高延迟', ws: ['live', 190], rtc: ['off', null],
+    note: '弱网', detail: '只剩一格并转为警示色' },
+];
+
+const tbody = document.querySelector('#matrix tbody');
+for (const item of cases) {
+  const tr = document.createElement('tr');
+  const label = document.createElement('td');
+  label.innerHTML = '<code>' + item.name + '</code>';
+
+  const indicator = document.createElement('td');
+  const host = document.createElement('div');
+  host.className = 'links';
+  indicator.append(host);
+
+  const desc = document.createElement('td');
+  desc.className = 'desc';
+  desc.innerHTML = '<b>' + (item.note || '—') + '</b><span>' + item.detail + '</span>';
+
+  const view = viewLinks({ ws: { phase: item.ws[0], latencyMs: item.ws[1] }, rtc: { phase: item.rtc[0], latencyMs: item.rtc[1] } });
+  renderLinks(host, view);
+  host.title = describeLinks(view) + ' · badge=' + (view.badge || 'none');
+
+  tr.append(label, indicator, desc);
+  tbody.append(tr);
+}
+document.body.dataset.ready = 'true';
+</script>
+</body>
+</html>
