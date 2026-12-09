@@ -18,6 +18,7 @@ const entries = [
   // The viewer bundles to an IIFE, so its pure state machine is also emitted as ESM for tests.
   { entry: 'viewer/links.ts', outfile: 'dist/viewer/links.mjs', neutral: true },
   { entry: 'viewer/status.ts', outfile: 'dist/viewer/status.mjs', neutral: true },
+  { entry: 'viewer/codec-choice.ts', outfile: 'dist/viewer/codec-choice.mjs', neutral: true },
 ];
 
 await Promise.all(entries.map(async ({ entry, outfile, neutral }) => {

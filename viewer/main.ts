@@ -16,6 +16,7 @@ import {
   type HostPipeline,
   type LatencyReport,
 } from './latency.js';
+import { pickCodec } from './codec-choice.js';
 import { viewLinks, type LinkPhase } from './links.js';
 import { renderLinks } from './status.js';
 import {
@@ -162,7 +163,10 @@ function syncLinks(): void {
   }
   // 只有两条链路都不出图才算画面陈旧；重连态与断开态的文案不同。
   if (view.stale) {
-    if (view.badge === 'reconnecting') setStale(true, 'Reconnecting…', 'Input is paused');
+    // 两种"没画面"要能区分，但不能用一句话互相覆盖事实：
+    // 正在自动重连时既是"已断开"又是"在重连"，文案要把两件事都说出来；
+    // 只有重连彻底停下，才只说断开并提示需要人工介入。
+    if (view.badge === 'reconnecting') setStale(true, 'Disconnected · reconnecting', 'Input is paused');
     else setStale(true, 'Disconnected', 'Auto-reconnect stopped');
   } else if (framesStale) {
     setStale(true, 'Stream stopped', 'Input is paused');
@@ -729,6 +733,8 @@ function draw(item: any): boolean {
   markFrameCurrent();
   const wasReady = ready;
   ready = true;
+  // 第一帧真正落屏，WS 链路才算在出图。
+  setLinkPhase('ws', 'live');
   if (!wasReady) renderCursor();
   retry = 0;
   setStatus(liveLabel());
@@ -826,6 +832,8 @@ let rtcBridge: RtcBridge | null = null;
 let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
+/** Codecs the host reported it can hardware-encode; kept for diagnostics. */
+let hostAdvertisedCodecs: string[] = [];
 /** What the bridge can offer a remote peer: a routable address or a TURN relay. */
 let bridgeReach: { hasPublicAddress: boolean; hasTurn: boolean; hasStun: boolean } | null = null;
 /** True when desk serves this page: it owns the device credential, so the page must not ask for one. */
@@ -882,6 +890,31 @@ async function rtcConfig(): Promise<RtcConfig | null> {
   }
   return bridgeConfig();
 }
+/** MIME the viewer's WebRTC stack decodes, lowercased, or null when it reports nothing. */
+function decodableMimes(): Set<string> | null {
+  try {
+    const capabilities = RTCRtpReceiver.getCapabilities?.('video');
+    if (!capabilities?.codecs?.length) return null;
+    return new Set(capabilities.codecs.map((codec) => codec.mimeType.toLowerCase()));
+  } catch {
+    return null;
+  }
+}
+
+/** Asks the bridge which codecs the host can hardware-encode. */
+async function hostCodecs(): Promise<string[]> {
+  try {
+    const response = await fetch('/__rtc/codecs', {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(2000),
+    });
+    if (!response.ok) return [];
+    const body = await response.json().catch(() => null);
+    return Array.isArray(body?.codecs) ? body.codecs.filter((codec: unknown): codec is string => typeof codec === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Probes the desk bridge once. The engine build used by the desk service has no WebRTC
  * compiled in, so the agent's bridge is the only peer connection that can be offered.
@@ -897,7 +930,10 @@ function bridgeConfig(): Promise<RtcConfig | null> {
           // Only desk answers on /__rtc, which also means desk owns the device credential.
           deskManaged = true;
           retireTokenUi();
-          rtcBridge = { base: '/__rtc', codec: hostCodec === 'hevc' ? 'hevc' : 'h264' };
+          const advertised = await hostCodecs();
+          hostAdvertisedCodecs = advertised;
+          hostCodec = pickCodec(advertised.length ? advertised : ['h264'], decodableMimes());
+          rtcBridge = { base: '/__rtc', codec: hostCodec };
           const reach = await health.json().catch(() => null);
           bridgeReach = {
             hasPublicAddress: reach?.hasPublicAddress === true,
@@ -2171,8 +2207,9 @@ function openWs(current: number, requestedPath?: string) {
     opened = true;
     if (current !== epoch) return;
     if (!fellBackToWs) {
+      // 打开 socket 不等于在出图：链路要等真的画出一帧才算 live，
+      // 否则上一段视频的死画面会被"解除灰化"，输入也在这个空流上恢复。
       transport = { state: 'ws-live', rtcProbe: canProbeRtc() ? 'idle' : 'unavailable' };
-      setLinkPhase('ws', 'live');
       maybeProbeRtc();
     }
     if (audio.video.state !== 'active') {
@@ -2504,6 +2541,7 @@ function diagnosticsText(): string {
   add('Stale (picture not current)', stale);
   add('Input open', inputOpen());
   add('Host codec', hostCodec);
+  add('Host codecs', hostAdvertisedCodecs.length ? hostAdvertisedCodecs.join(', ') : '(unknown)');
   add('Host backend', hostBackend || '(unknown)');
   add('Encoder', activeEncoder || '(unknown)');
   add('Configured fps', configuredFps || '(unknown)');

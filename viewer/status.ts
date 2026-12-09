@@ -53,6 +53,10 @@ function renderSlot(kind: 'ws' | 'rtc', view: LinksView['ws'], active: boolean):
 
 /** 把两条链路渲染进 host，并返回当前视图；调用方按需继续使用。 */
 export function renderLinks(host: HTMLElement, view: LinksView): void {
+  // 非 DOM 环境（单测的假 document、或将来服务端渲染）不该因为画装饰性元素而崩：
+  // 状态本身是纯数据，渲染是可选的一层。
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+  if (host === null || host === undefined) return;
   host.replaceChildren(
     renderSlot('ws', view.ws, view.active === 'ws'),
     renderSlot('rtc', view.rtc, view.active === 'rtc'),
