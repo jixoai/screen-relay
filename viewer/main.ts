@@ -7,7 +7,15 @@ import {
   audible, audioView, effectiveSettings, initialAudio, micOpen, micSending, reduceAudio,
   type AudioEffect, type AudioEvent, type AudioModel, type AudioSettings, type Codec, type MicConstraints, type TrackMask,
 } from './audio-state.js';
-import { LatencyMeter, clockSync, formatLatency, type ClockSync, type HostPipeline } from './latency.js';
+import {
+  LatencyMeter,
+  clockSync,
+  formatLatency,
+  type ClockSync,
+  type FrameLatency,
+  type HostPipeline,
+  type LatencyReport,
+} from './latency.js';
 import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
   type TargetOS,
@@ -96,6 +104,15 @@ const stats = ((window as any).nativeStats = {
 const latency = new LatencyMeter();
 /** Host capture and encode cost, from the lane statistics in /capabilities. */
 let hostPipeline: HostPipeline = { captureMs: 0, encodeMs: 0 };
+/**
+ * WebRTC latency, derived from the receiver's own counters. A peer connection exposes no
+ * capture timestamps, so the host pipeline is taken from /capabilities and the viewer-side
+ * segments from inbound-rtp: jitter-buffer delay for transport plus queueing, and total
+ * decode time per decoded frame.
+ */
+let rtcLatency: LatencyReport | null = null;
+const rtcLatencyTotals: number[] = [];
+let rtcPreviousCounters: { jitterDelay: number; jitterCount: number; decodeTime: number; decoded: number } | null = null;
 /** Viewer clock mapped onto the host clock, refreshed with each /capabilities read. */
 let clockOffset: ClockSync | null = null;
 let reconnectMode: 'automatic' | 'grant-ended' = 'automatic';
@@ -1006,8 +1023,16 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
     }
     throw new Error(message ? `HTTP ${answer.status}: ${message.slice(0, 300)}` : `HTTP ${answer.status}`);
   }
+  // The engine names the session in Location; the desk bridge names it in X-Desk-RTC-Session.
+  // Reading only Location left the bridge path pointing at a literal "/session", so claim,
+  // release and delete all missed the real session.
   const locationHeader = answer.headers.get('location');
-  const session = locationHeader ? new URL(locationHeader, location.href).href : rtcBridge ? `${rtcBridge.base}/session` : '/rtc/session';
+  const bridgeSession = answer.headers.get('x-desk-rtc-session');
+  const session = locationHeader
+    ? new URL(locationHeader, location.href).href
+    : rtcBridge
+      ? (bridgeSession ? `${rtcBridge.base}/sessions/${bridgeSession}` : `${rtcBridge.base}/session`)
+      : '/rtc/session';
   try {
     await peer.setRemoteDescription({ type: 'answer', sdp: await answer.text() });
   } catch (error) {
@@ -1069,13 +1094,15 @@ async function sampleRtc() {
   try {
     const reports = await peer.getStats();
     if (pc !== peer) return;
-    let received: number | undefined, decoded: number | undefined;
+    let received: number | undefined, decoded: number | undefined, inbound: any;
     reports.forEach((report: any) => {
       if (report.type !== 'inbound-rtp' || (report.kind ?? report.mediaType) !== 'video' || report.isRemote) return;
       if (Number.isFinite(report.bytesReceived)) received = report.bytesReceived;
       if (Number.isFinite(report.framesDecoded)) decoded = report.framesDecoded;
       if (report.frameWidth > 0 && report.frameHeight > 0) { rtcWidth = report.frameWidth; rtcHeight = report.frameHeight; }
+      inbound = report;
     });
+    if (inbound) sampleRtcLatency(inbound);
     if (received !== undefined) {
       if (rtcReceived !== undefined && received >= rtcReceived) stats.bytes += received - rtcReceived;
       rtcReceived = received;
@@ -1089,6 +1116,47 @@ async function sampleRtc() {
     if (rtcSamplingPeer === peer) rtcSamplingPeer = undefined;
   }
 }
+/** Turns one inbound-rtp report into a latency sample; counters are deltas since the last call. */
+function sampleRtcLatency(inbound: any): void {
+  const jitterDelay = Number(inbound.jitterBufferDelay);
+  const jitterCount = Number(inbound.jitterBufferEmittedCount);
+  const decodeTime = Number(inbound.totalDecodeTime);
+  const decoded = Number(inbound.framesDecoded);
+  if (![jitterDelay, jitterCount, decodeTime, decoded].every(Number.isFinite) || decoded < 1) return;
+
+  const previous = rtcPreviousCounters;
+  // Counters reset when the peer renegotiates; take the first sample after that as a baseline.
+  if (!previous || jitterCount < previous.jitterCount || decoded < previous.decoded) {
+    rtcPreviousCounters = { jitterDelay, jitterCount, decodeTime, decoded };
+    return;
+  }
+  const frames = decoded - previous.decoded;
+  const emitted = jitterCount - previous.jitterCount;
+  rtcPreviousCounters = { jitterDelay, jitterCount, decodeTime, decoded };
+  if (frames < 1 || emitted < 1) return;
+
+  const networkMs = (jitterDelay - previous.jitterDelay) / emitted * 1000;
+  const decodeMs = (decodeTime - previous.decodeTime) / frames * 1000;
+  if (!Number.isFinite(networkMs) || !Number.isFinite(decodeMs) || networkMs < 0 || decodeMs < 0) return;
+
+  const latest: FrameLatency = {
+    captureMs: hostPipeline.captureMs,
+    encodeMs: hostPipeline.encodeMs,
+    networkMs,
+    decodeMs,
+    // The browser hands a decoded frame to the compositor immediately; that hop is not
+    // measurable from script and is smaller than one display refresh.
+    paintMs: 0,
+    totalMs: hostPipeline.captureMs + hostPipeline.encodeMs + networkMs + decodeMs,
+  };
+  rtcLatencyTotals.push(latest.totalMs);
+  if (rtcLatencyTotals.length > 12) rtcLatencyTotals.shift();
+  const sorted = [...rtcLatencyTotals].sort((left, right) => left - right);
+  const middle = sorted.length >> 1;
+  const medianTotal = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  rtcLatency = { frames: rtcLatencyTotals.length, latest, median: { ...latest, totalMs: medianTotal } };
+}
+
 /** Ends the session on the engine so it stops encoding for a peer connection the viewer has dropped. */
 function deleteRtc(session: string): Promise<void> {
   return fetch(session, { method: 'DELETE', cache: 'no-store', redirect: 'error', keepalive: true, headers: authHeaders() }).then(() => {}, () => {});
@@ -2429,7 +2497,7 @@ function renderHud(fps: number, mbps: number, metrics: string) {
     hostFps: configuredFps,
     drawnFps: fps,
     mbps,
-    latency: latency.report(),
+    latency: isRtcActive() && rtcLatency ? rtcLatency : latency.report(),
     metrics,
   });
   const hud = document.querySelector('#hud')!;
@@ -2713,8 +2781,36 @@ function applyControl() {
   const input = viewOnly ? 'viewing' : 'controlling';
   if (audio.input !== input) dispatchAudio({ type: 'input', input });
 }
+/** True when control can move without renegotiating: the peer connection already carries input. */
+function canSwapControlLive(): boolean {
+  return transport.state === 'rtc-live' && Boolean(rtcSession) && Boolean(rtcBridge);
+}
+/**
+ * Moves engine input ownership on a live peer connection.
+ *
+ * Taking or releasing control used to tear the session down and reconnect, which dropped the
+ * transport back to WebSocket while it renegotiated. The peer connection itself does not care
+ * about ownership, so only the bridge's engine dial has to change, and audio senders follow
+ * through replaceTrack.
+ */
+function swapControlLive(next: boolean): void {
+  release();
+  viewOnly = next;
+  takeRequested = !next;
+  applyControl();
+  routeMic();
+  setStatus(liveLabel());
+  const id = rtcSession!.split('/').pop();
+  void fetch(`${rtcBridge!.base}/sessions/${id}/${next ? 'release' : 'claim'}`, {
+    method: 'POST', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
+  }).catch(() => {});
+}
 function setViewOnly(next: boolean) {
   if (reconnectMode === 'grant-ended' || viewOnly === next || (access === 'watch' && !next)) return;
+  if (canSwapControlLive()) {
+    swapControlLive(next);
+    return;
+  }
   release();
   viewOnly = next;
   takeRequested = !next;
