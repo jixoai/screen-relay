@@ -948,11 +948,24 @@ function opusOffer(sdp: string): string {
     return rtpmap && !tuned.has(rtpmap[1]) ? [line, `a=fmtp:${rtpmap[1]} stereo=1`] : [line];
   }).join('\r\n');
 }
-/** base64url without padding, for carrying an SDP in a query string. */
-function base64Url(text: string): string {
+/** base64url without padding. */
+function base64UrlBytes(bytes: Uint8Array): string {
   let binary = '';
-  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * Packs an SDP for a query string. A browser offer is about 8 KB, and base64 alone pushes the
+ * URL past the request-line limit that front proxies enforce, so it is deflated first; the
+ * bridge reads the same raw-deflate stream. Without CompressionStream the plain form is kept.
+ */
+async function packedOffer(sdp: string): Promise<{ query: string; values: string }> {
+  const bytes = new TextEncoder().encode(sdp);
+  if (typeof CompressionStream === 'undefined') return { query: 'sdp', values: base64UrlBytes(bytes) };
+  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const packed = new Uint8Array(await new Response(stream).arrayBuffer());
+  return { query: 'enc=deflate&sdp', values: base64UrlBytes(packed) };
 }
 
 /** Exchanges one non-trickle offer for the engine's answer and returns the URL of the session it created. */
@@ -972,7 +985,9 @@ async function negotiate(peer: RTCPeerConnection): Promise<string> {
   const base = rtcBridge ? `${rtcBridge.base}/offer?codec=${rtcBridge.codec}` : viewOnly ? '/rtc?view=1' : '/rtc';
   // A remote viewer reaches the desk bridge through the relay's HTTP tunnel, which drops
   // request bodies, so the offer rides in the query string there and as a body otherwise.
-  const endpoint = rtcBridge ? `${base}&sdp=${base64Url(peer.localDescription!.sdp)}` : base;
+  const endpoint = rtcBridge
+    ? await packedOffer(peer.localDescription!.sdp).then((packed) => `${base}&${packed.query}=${packed.values}`)
+    : base;
   const answer = await fetch(endpoint, {
     method: rtcBridge ? 'GET' : 'POST', cache: 'no-store', redirect: 'error',
     body: rtcBridge ? undefined : peer.localDescription!.sdp,
@@ -1310,9 +1325,16 @@ async function probeRtcUpgrade() {
   const current = epoch;
   const attempt: RtcProbeSession = { timer: undefined, connected: false, presenting: false, attached: false, done: false };
   probe = attempt;
-  attempt.timer = setTimeout(() => { if (probe === attempt) abandonProbe('timed out'); }, RTC_PROBE_TIMEOUT_MS);
+  attempt.timer = setTimeout(() => {
+    if (probe !== attempt) return;
+    const pc = attempt.pc;
+    const detail = pc ? `${probeNote || 'ice -'}/${pc.connectionState}` : '';
+    abandonProbe('timed out ' + detail);
+  }, RTC_PROBE_TIMEOUT_MS);
+  let stage = 'ice';
   try {
     const config = await rtcConfig();
+    stage = 'offer';
     if (probe !== attempt) return;
     if (current !== epoch) { abandonProbe('the stream reconnected'); return; }
     if (!config?.enabled) { abandonProbe('the engine does not offer WebRTC'); return; }
@@ -1339,12 +1361,16 @@ async function probeRtcUpgrade() {
       if (peer.connectionState === 'failed') { abandonProbe(`connection ${peer.connectionState}`); return; }
       tryCutOver(attempt);
     };
+    peer.oniceconnectionstatechange = () => {
+      if (probe !== attempt) return;
+      probeNote = `ice ${peer.iceConnectionState}`;
+    };
     const session = await negotiate(peer);
     if (probe !== attempt) { deleteRtc(session); return; }
     attempt.session = session;
     tryCutOver(attempt);
   } catch (error: any) {
-    if (probe === attempt) abandonProbe(error.message);
+    if (probe === attempt) abandonProbe(stage + ' ' + (error?.name ?? 'error') + ': ' + (error?.message ?? error));
   }
 }
 /** Marks the probing peer as presenting as soon as one of its frames actually reaches the screen. */
