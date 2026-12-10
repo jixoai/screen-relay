@@ -19,6 +19,7 @@ const entries = [
   { entry: 'viewer/links.ts', outfile: 'dist/viewer/links.mjs', neutral: true },
   { entry: 'viewer/status.ts', outfile: 'dist/viewer/status.mjs', neutral: true },
   { entry: 'viewer/codec-choice.ts', outfile: 'dist/viewer/codec-choice.mjs', neutral: true },
+  { entry: 'viewer/trace.ts', outfile: 'dist/viewer/trace.mjs', neutral: true },
 ];
 
 await Promise.all(entries.map(async ({ entry, outfile, neutral }) => {

@@ -18,6 +18,7 @@ import {
 } from './latency.js';
 import { pickCodec } from './codec-choice.js';
 import { viewLinks, type LinkPhase } from './links.js';
+import { TraceRing, renderTrace, type TraceSample } from './trace.js';
 import { renderLinks } from './status.js';
 import {
   defaultMetaAsCtrl, mapModifierKey, metaToggleLabel, shortcutLabel, targetOSFromBackend,
@@ -107,6 +108,106 @@ const stats = ((window as any).nativeStats = {
 const latency = new LatencyMeter();
 /** Host capture and encode cost, from the lane statistics in /capabilities. */
 let hostPipeline: HostPipeline = { captureMs: 0, encodeMs: 0 };
+/**
+ * 常开的诊断环形缓冲。抖动是事后才被发现的：等用户点"开始记录"，尖峰已经过去了，
+ * 所以这里始终保留最近三分钟，出问题再导出。
+ */
+const traceRing = new TraceRing();
+/** 上一轮采样的累计计数器，用来算增量而不是把累计值当瞬时值。 */
+let tracePrevious = { lost: 0, nacks: 0, plis: 0, superseded: 0, drawn: 0, bytes: 0, time: 0,
+  encodedTotal: 0, encodedAt: 0 };
+/** 宿主编码帧率，由 /capabilities 的 encoded 增量算出；采样时填进 trace。 */
+let hostFpsMeasured: number | null = null;
+
+/**
+ * Records one trace sample from the same numbers the HUD already uses.
+ *
+ * The counters behind lost/nacks/plis are cumulative for the whole connection, so a sample
+ * records the delta since the previous one; storing the running total would make a single
+ * spike look like it lasted the entire session.
+ */
+async function sampleTrace(): Promise<void> {
+  const now = performance.now();
+  const seconds = tracePrevious.time === 0 ? 0 : Math.max((now - tracePrevious.time) / 1000, 0.001);
+  const snapshot = await rtcStatsSnapshot();
+  const number = (key: string): number | null => {
+    const value = snapshot[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  };
+  const counter = (key: string): number => {
+    const value = snapshot[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  };
+  const lost = Math.max(0, counter('packetsLost') - tracePrevious.lost);
+  const nacks = Math.max(0, counter('nackCount') - tracePrevious.nacks);
+  const plis = Math.max(0, counter('pliCount') - tracePrevious.plis);
+  const superseded = Math.max(0, stats.superseded - tracePrevious.superseded);
+  const frames = Math.max(0, stats.drawn - tracePrevious.drawn);
+  const bytes = Math.max(0, stats.bytes - tracePrevious.bytes);
+  const local = typeof snapshot.localCandidateType === 'string' ? snapshot.localCandidateType : null;
+  const remote = typeof snapshot.remoteCandidateType === 'string' ? snapshot.remoteCandidateType : null;
+  const rttMs = number('currentRoundTripTime');
+  const report = latency.report();
+  const sample: TraceSample = {
+    t: Math.round(now),
+    wall: new Date().toISOString(),
+    transportState: transport.state,
+    transportMode,
+    peerConnection: pc?.connectionState ?? null,
+    fps: seconds > 0 ? Math.round((frames / seconds) * 10) / 10 : 0,
+    mbps: seconds > 0 ? Math.round((bytes * 8 / seconds / 1_000_000) * 100) / 100 : 0,
+    hostFps: hostFpsMeasured,
+    captureMs: hostPipeline.captureMs,
+    encodeMs: hostPipeline.encodeMs,
+    latencyMs: report && report.frames > 0 ? Math.round(report.median.totalMs * 10) / 10 : null,
+    networkMs: report && report.frames > 0 ? Math.round(report.median.networkMs * 10) / 10 : null,
+    superseded, lost, nacks, plis,
+    jitterMs: number('jitter'),
+    width: number('frameWidth'),
+    height: number('frameHeight'),
+    transport: local || remote ? { local, remote, rttMs } : null,
+    stale,
+  };
+  traceRing.addSample(sample);
+  // 只更新本函数负责的字段：整体替换会连 encodedTotal/encodedAt 一起清零，
+  // 而那两项由 refreshHostStats 维护，清零后宿主帧率永远停在「还没有基线」。
+  tracePrevious.lost = counter('packetsLost');
+  tracePrevious.nacks = counter('nackCount');
+  tracePrevious.plis = counter('pliCount');
+  tracePrevious.superseded = stats.superseded;
+  tracePrevious.drawn = stats.drawn;
+  tracePrevious.bytes = stats.bytes;
+  tracePrevious.time = now;
+}
+
+/**
+ * Writes the current window to a file and hands it to the operator.
+ *
+ * Nothing is uploaded: the file is the whole artifact, and whoever hit the button decides
+ * where it goes. That keeps a diagnostic tool from quietly becoming a data export.
+ */
+function exportTrace(): void {
+  const text = renderTrace(traceRing, {
+    page: location.href.replace(/([?&]key=)[^&]*/, '$1<redacted>'),
+    userAgent: navigator.userAgent,
+    host: { codec: hostCodec, backend: hostBackend, encoder: activeEncoder, fps: configuredFps },
+  });
+  const blob = new Blob([text], { type: 'application/x-ndjson' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `trace-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  setStatus(`已导出 ${traceRing.size} 条采样（最近 3 分钟）`);
+}
+
+/** Pins a marker on the timeline so the operator can say "it was here" without describing it. */
+function markTrace(): void {
+  traceRing.addEvent({ t: Math.round(performance.now()), wall: new Date().toISOString(), kind: 'marker' });
+  setStatus('已标记此刻，导出时会带上');
+}
+
+
 /**
  * WebRTC latency, derived from the receiver's own counters. A peer connection exposes no
  * capture timestamps, so the host pipeline is taken from /capabilities and the viewer-side
@@ -2634,6 +2735,72 @@ function renderHud(fps: number, mbps: number, metrics: string) {
     return line;
   }));
 }
+/**
+ * Reads the host-side numbers that only make sense as a continuous series.
+ *
+ * loadCapabilities() also runs one-off UI work (probing RTC, applying the control state);
+ * repeating that every second would re-trigger those side effects, so this deliberately
+ * fetches only the parts that describe the host's own condition. The encoder frame counter
+ * becomes a rate here: that is the one host number that can tell a stalled encoder apart
+ * from a stalled network.
+ */
+/**
+ * Picks the lane the viewer is actually decoding.
+ *
+ * The engine keeps one capture-and-encode lane per configured codec, and only the lane the
+ * viewer negotiated carries frames. Reading the first lane instead of the active one is a
+ * silent zero: a host that is plainly encoding would report no captures and no frames, which
+ * is exactly the wrong conclusion for a diagnostic tool.
+ */
+function pickHostLane(lanes: unknown): Record<string, unknown> | null {
+  if (!Array.isArray(lanes) || lanes.length === 0) return null;
+  const usable = lanes.filter((lane) => lane && typeof lane === 'object') as Record<string, unknown>[];
+  if (usable.length === 0) return null;
+  // Someone decoding a lane is the strongest evidence that it is the one serving this viewer;
+  // the codec name is a weaker guess, since the engine labels its lanes and the viewer may
+  // have negotiated a different one than the first lane it was offered.
+  const serving = usable.find((lane) => Number(lane.subscribers) > 0);
+  if (serving) return serving;
+  const byCodec = usable.find((lane) => lane.codec === hostCodec);
+  return byCodec ?? usable[0];
+}
+
+let hostStatsInFlight = false;
+function refreshHostStats(): void {
+  if (access !== 'owner' || !ready || hostStatsInFlight) return;
+  hostStatsInFlight = true;
+  const sentAt = performance.now();
+  fetch('/capabilities', { cache: 'no-store', redirect: 'error', headers: authHeaders() })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+      const receivedAt = performance.now();
+      if (Number.isFinite(data?.clock_us)) clockOffset = clockSync(data.clock_us, sentAt, receivedAt);
+      // 必须读 viewer 实际在用的那条 lane。引擎给每条码道各开一条采集编码链，
+      // 取 lanes[0] 会读到另一条空转 lane 的计数器（实测：hevc encoded=0、
+      // h264 encoded=375），于是宿主侧数据全是零，看起来像编码器没在工作。
+      const lane = pickHostLane(data?.lanes);
+      if (lane) hostPipeline = { captureMs: Number(lane.capture_ms) || 0, encodeMs: (Number(lane.convert_ms) || 0) + (Number(lane.encode_ms) || 0) };
+      const encodedTotal = Number(lane?.encoded);
+      // 用请求发起时刻而不是响应到达时刻：并发或重试时两次响应可能几乎同时落地，
+      // 以到达时间算 elapsed 会逼近 0，把帧数增量放大成荒谬的速率（实测出现过 1666 fps）。
+      const sampledAt = sentAt;
+      const elapsed = (sampledAt - tracePrevious.encodedAt) / 1000;
+      if (Number.isFinite(encodedTotal) && tracePrevious.encodedAt > 0 && elapsed >= 0.5) {
+        const produced = encodedTotal - tracePrevious.encodedTotal;
+        // 计数器只在引擎重启后回落；回落说明这是新会话，重新取基线而不是当成负增量。
+        if (produced >= 0) {
+          hostFpsMeasured = Math.round((produced / elapsed) * 10) / 10;
+        }
+      }
+      if (Number.isFinite(encodedTotal) && (tracePrevious.encodedAt === 0 || elapsed >= 0.5)) {
+        tracePrevious.encodedTotal = encodedTotal;
+        tracePrevious.encodedAt = sampledAt;
+      }
+    })
+    .catch(() => {})
+    .finally(() => { hostStatsInFlight = false; });
+}
+
 function loadCapabilities() {
   if (access !== 'owner') return;
   const sentAt = performance.now();
@@ -2647,7 +2814,6 @@ function loadCapabilities() {
       const receivedAt = performance.now();
       if (Number.isFinite(data?.clock_us)) clockOffset = clockSync(data.clock_us, sentAt, receivedAt);
       const lane = Array.isArray(data?.lanes) ? data.lanes[0] : null;
-      if (typeof lane?.codec === 'string') hostCodec = lane.codec;
       if (lane) hostPipeline = { captureMs: Number(lane.capture_ms) || 0, encodeMs: (Number(lane.convert_ms) || 0) + (Number(lane.encode_ms) || 0) };
       if (Number.isFinite(data?.fps) && data.fps > 0) configuredFps = data.fps;
       if (typeof data?.encoder === 'string') activeEncoder = data.encoder;
@@ -2686,6 +2852,8 @@ function startHud() {
       if (gen !== hudGeneration || document.hidden) return;
     }
     syncLinks();
+    refreshHostStats();
+    void sampleTrace().catch(() => { /* 诊断不能影响串流 */ });
     const now = performance.now(), seconds = Math.max((now - previousTime) / 1000, 0.001);
     const fps = (stats.drawn - previousDrawn) / seconds;
     const mbps = (stats.bytes - previousBytes) * 8 / seconds / 1_000_000;
@@ -2973,6 +3141,7 @@ const toolbarActions: Record<string, (button: Element) => void> = {
   },
   screenshot: () => (isRtcActive() && video.videoWidth ? saveRtcScreenshot() : saveScreenshot(canvas)),
   control: () => setViewOnly(!viewOnly),
+  trace: () => { markTrace(); exportTrace(); },
   stats: (button) => {
     const panel = document.querySelector('#stats')!;
     panel.hidden = !panel.hidden;
