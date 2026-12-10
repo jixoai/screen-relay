@@ -126,10 +126,46 @@ let hostFpsMeasured: number | null = null;
  * records the delta since the previous one; storing the running total would make a single
  * spike look like it lasted the entire session.
  */
+/**
+ * Builds the trace's view of the PeerConnection from the sample the HUD already took.
+ *
+ * Diagnostics used to call getStats() a second time. Two independent samples of the same
+ * connection drift apart: each consumer subtracts its own previous counter and divides by
+ * its own elapsed time, so the rates they derive disagree. Reading the same report keeps one
+ * clock and one baseline for the whole page.
+ */
+function traceSnapshot(): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    connectionState: pc?.connectionState ?? 'closed',
+    transportState: transport.state,
+    transportMode,
+    transport,
+    probe: probeNote || null,
+    stale,
+    inputOpen: inputOpen(),
+  };
+  const reports = rtcLastStats?.reports;
+  const inbound = rtcLastStats?.inbound;
+  if (inbound) {
+    for (const field of RTC_STAT_FIELDS) result[field] = inbound[field];
+    result.mimeType = reports?.get(inbound.codecId)?.mimeType;
+    result.width = Number.isFinite(inbound.frameWidth) ? inbound.frameWidth : null;
+    result.height = Number.isFinite(inbound.frameHeight) ? inbound.frameHeight : null;
+  }
+  reports?.forEach((report: any) => {
+    if (report.type === 'candidate-pair' && (report.selected || (report.nominated && report.state === 'succeeded'))) {
+      result.currentRoundTripTime = report.currentRoundTripTime;
+      result.localCandidateType = reports.get(report.localCandidateId)?.candidateType;
+      result.remoteCandidateType = reports.get(report.remoteCandidateId)?.candidateType;
+    }
+  });
+  return result;
+}
+
 async function sampleTrace(): Promise<void> {
   const now = performance.now();
   const seconds = tracePrevious.time === 0 ? 0 : Math.max((now - tracePrevious.time) / 1000, 0.001);
-  const snapshot = await rtcStatsSnapshot();
+  const snapshot = traceSnapshot();
   const number = (key: string): number | null => {
     const value = snapshot[key];
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -920,6 +956,7 @@ type RtcConfig = { enabled: boolean; iceServers?: RTCIceServer[] };
 /** desk-rtc, the Go bridge the agent exposes at /__rtc. It stands in when the engine was built without WebRTC. */
 type RtcBridge = { base: string; codec: string };
 let rtcBridge: RtcBridge | null = null;
+let rtcLastStats: { inbound: any | null; reports: RTCStatsReport | null; at: number } | null = null;
 let bridgeProbe: Promise<RtcConfig | null> | undefined;
 /** Video codec the engine's first lane encodes, so the bridge packets what the engine actually sends. */
 let hostCodec = 'h264';
@@ -1300,6 +1337,9 @@ async function sampleRtc() {
       inbound = report;
     });
     if (inbound) sampleRtcLatency(inbound);
+    // 诊断只读这一份结果，不再自己调用 getStats()：对同一个 PeerConnection 采样两次会让
+    // 帧数/字节的增量与时间窗错配，两个消费者会各自算出互相矛盾的速率。
+    rtcLastStats = { inbound: inbound ?? null, reports, at: performance.now() };
     if (received !== undefined) {
       if (rtcReceived !== undefined && received >= rtcReceived) stats.bytes += received - rtcReceived;
       rtcReceived = received;
@@ -1567,6 +1607,13 @@ function tryCutOver(attempt: RtcProbeSession) {
   rtcAudioTransceiver = attempt.audioTransceiver;
   generation = events.generation;
   ready = true;
+  // 每次重新建立流会话都是一次新的机会：桥可能只是在重启，探测预算不该在页面的整个
+  // 生命周期里一次性烧光。原先 probeAttempts 从不复位，一次撞上桥端口漂移就会在十秒内
+  // 耗尽四次机会，之后即使桥恢复，这个页面也永远停在 WebSocket 上。
+  if (transport.state !== 'rtc-live') {
+    probeAttempts = 0;
+    fellBackToWs = false;
+  }
   video.hidden = false;
   canvas.hidden = true;
   transport = { state: 'rtc-live', fallback: true };
@@ -3141,7 +3188,6 @@ const toolbarActions: Record<string, (button: Element) => void> = {
   },
   screenshot: () => (isRtcActive() && video.videoWidth ? saveRtcScreenshot() : saveScreenshot(canvas)),
   control: () => setViewOnly(!viewOnly),
-  trace: () => { markTrace(); exportTrace(); },
   stats: (button) => {
     const panel = document.querySelector('#stats')!;
     panel.hidden = !panel.hidden;
@@ -3223,6 +3269,12 @@ function replaceAccess(value: string, next: Access) {
   applyControl();
   connect();
 }
+// 导出 trace 放在诊断面板里，而不是工具栏：它是一次性的排障动作，不属于每台设备
+// 每个用户每天要看的控件，挤进工具栏会把手机上的一行挤成两行。
+document.querySelector('#export-trace')?.addEventListener('click', () => {
+  markTrace();
+  exportTrace();
+});
 for (const id of ['#copy-diag', '#copy-diag-hud']) {
   (document.querySelector(id) as HTMLElement | null)?.addEventListener('click', () => { void copyDiagnostics(); });
 }
