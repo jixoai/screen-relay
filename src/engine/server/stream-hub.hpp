@@ -197,6 +197,9 @@ class StreamHub {
   struct LaneStats {
     VideoCodec codec = VideoCodec::h264;
     CaptureStats stats;
+    // Live viewers currently decoding this lane. Unlike the frame counters this answers
+    // "is anyone using this codec right now", which stays true while the screen is static.
+    size_t subscribers = 0;
   };
   std::vector<LaneStats> laneStats() const;
   std::pair<int, int> dimensions() const;

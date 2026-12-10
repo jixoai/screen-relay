@@ -972,6 +972,7 @@ int callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t
                           ",\"hardware\":" + (lane_stats.hardware_encoder ? "true" : "false") +
                           ",\"state\":" + jsonString(lane_stats.encoder_state) +
                           ",\"captures\":" + std::to_string(lane_stats.captures) +
+                          ",\"subscribers\":" + std::to_string(lane.subscribers) +
                           ",\"encoded\":" + std::to_string(lane_stats.encoded) +
                           ",\"dropped\":" + std::to_string(lane_stats.dropped_frames) +
                           ",\"capture_ms\":" + per(lane_stats.capture_ns, lane_stats.captures) +

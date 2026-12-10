@@ -764,7 +764,14 @@ CaptureStats StreamHub::stats() const {
 
 std::vector<StreamHub::LaneStats> StreamHub::laneStats() const {
   std::vector<LaneStats> out;
-  for (const auto& lane : lanes_) out.push_back(LaneStats{lane->codec, lane->capture->stats()});
+  for (size_t index = 0; index < lanes_.size(); ++index) {
+    size_t active = 0;
+    for (const auto& sub : subscribers_) {
+      if (!sub || sub->failed || sub->lane != index) continue;
+      if (videoActive(sub->state)) ++active;
+    }
+    out.push_back(LaneStats{lanes_[index]->codec, lanes_[index]->capture->stats(), active});
+  }
   return out;
 }
 

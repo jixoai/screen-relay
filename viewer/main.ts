@@ -122,10 +122,6 @@ const links = {
   ws: { phase: 'connecting' as LinkPhase, latencyMs: null as number | null },
   rtc: { phase: 'off' as LinkPhase, latencyMs: null as number | null },
 };
-/** 画面停滞看门狗单独记账，避免与链路状态互相覆盖。 */
-let framesStale = false;
-/** 当前承载链路的起始时间；切流瞬间还没有帧，看门狗需要跳过这段空窗。 */
-let activeSince = 0;
 let lastActive: 'ws' | 'rtc' | null = null;
 const linksHost = document.querySelector('#links') as HTMLElement | null;
 /**
@@ -159,7 +155,6 @@ function syncLinks(): void {
   if (linksHost) renderLinks(linksHost, view);
   if (view.active !== lastActive) {
     lastActive = view.active;
-    activeSince = performance.now();
   }
   // 只有两条链路都不出图才算画面陈旧；重连态与断开态的文案不同。
   if (view.stale) {
@@ -168,8 +163,6 @@ function syncLinks(): void {
     // 只有重连彻底停下，才只说断开并提示需要人工介入。
     if (view.badge === 'reconnecting') setStale(true, 'Disconnected · reconnecting', 'Input is paused');
     else setStale(true, 'Disconnected', 'Auto-reconnect stopped');
-  } else if (framesStale) {
-    setStale(true, 'Stream stopped', 'Input is paused');
   } else {
     setStale(false);
   }
@@ -541,12 +534,7 @@ function setStale(next: boolean, reason?: string, hint?: string) {
 /** Marks the picture current and un-gray it; called from the actual paint path only. */
 function markFrameCurrent() {
   lastFrameAt = performance.now();
-  if (framesStale) {
-    framesStale = false;
-    syncLinks();
-  } else if (stale) {
-    setStale(false);
-  }
+  if (stale) setStale(false);
 }
 /** Syncs the overlay with the current state once at boot; the markup ships it hidden. */
 function initStaleUi() {
@@ -554,15 +542,17 @@ function initStaleUi() {
   if (overlay) overlay.hidden = !stale;
   document.querySelector('#stage')?.classList.toggle('stale', stale);
 }
-/** Notices a stream that stopped delivering without ever reporting an error. */
-const STALE_AFTER_MS = 2000;
-function watchStaleness() {
-  const now = performance.now();
-  if (!framesStale && ready && lastFrameAt && now - lastFrameAt > STALE_AFTER_MS && now - activeSince > STALE_AFTER_MS) {
-    framesStale = true;
-    syncLinks();
-  }
-}
+/**
+ * A still desktop produces no frames: the engine only encodes when pixels change, so silence is
+ * the normal state of an idle session, not a fault.
+ *
+ * This used to pause input and gray the stage after two quiet seconds. That turned a healthy idle
+ * session into "Stream stopped", and worse, it was self-defeating: input is what causes pixels to
+ * change, so pausing it removed the only way to make the picture move again.
+ *
+ * Dead media is still reported, but by the transport itself (socket close, peer connection
+ * failed/closed), which is the layer that actually knows the pipe is gone.
+ */
 /** Sends one input record, with its button and modifier masks set, on the transport carrying the stream. */
 function transmit(record: InputEvent) {
   if (isRtcActive()) channel!.send(encodeInputRecord(record) as Uint8Array<ArrayBuffer>);
@@ -3107,7 +3097,6 @@ if (new URLSearchParams(location.search).get('debug') === '1') {
 (globalThis as any).__relayDebugNote = () => lastProbe;
 if (!document.hidden) startHud();
 initStaleUi();
-setInterval(watchStaleness, 500);
 applyScale();
 applyMeta();
 applyControl();

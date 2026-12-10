@@ -294,10 +294,13 @@ struct CaptureEncoder::Impl {
       const PixelFormat format = source->pixelFormat();
       require(format == PixelFormat::BGRA || format == PixelFormat::ARGB, "unsupported capture pixel format");
       SurfacePlan plan;
-      // Concurrent lanes compete for the same encoder hardware, so each lane is budgeted as if it encoded
-      // the combined frame rate and the surface is scaled down when that budget cannot be met.
-      const unsigned budget_fps = settings.fps * std::max(1u, settings.concurrent_lanes);
-      source = fitCaptureSourceToBudget(std::move(source), budget_fps, &plan, settings.concurrent_lanes);
+      // The capture surface is created once and shared by every lane, so it is planned for the
+      // configured frame rate only. Budgeting it as if all lanes encoded at once shrank the picture
+      // for every viewer: a 4K host served 1310x736 because three codecs were enabled, even though
+      // a viewer decodes exactly one of them. Per-lane cost is an encoder concern; a lane that cannot
+      // keep up drops frames there, not by degrading the shared source for everyone.
+      const unsigned budget_fps = settings.fps;
+      source = fitCaptureSourceToBudget(std::move(source), budget_fps, &plan, 1);
       if (plan.scaled()) {
         std::fprintf(stderr, "capture: scaling %dx%d to %dx%d (%s, H.264 level %u.%u at %u fps)\n",
                      plan.source_width, plan.source_height, plan.stream_width, plan.stream_height,
